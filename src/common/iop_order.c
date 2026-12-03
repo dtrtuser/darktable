@@ -233,6 +233,7 @@ const dt_iop_order_entry_t v30_order[] = {
                                      // after scanner input color
                                      // profile
   { {28.5f }, "blurs", 0},           // physically-accurate blurs (motion and lens)
+  { {28.5f }, "glow", 0},            // creative streaks, halation and bloom on scene light
   { {28.5f }, "primaries", 0},
   { {29.0f }, "nlmeans", 0},         // signal processing (denoising)
                                      //    -> needs a signal as scene-referred as possible (even if it works in Lab)
@@ -358,6 +359,7 @@ const dt_iop_order_entry_t v50_order[] = {
                                      // after scanner input color
                                      // profile
   { {28.5f }, "blurs", 0},           // physically-accurate blurs (motion and lens)
+  { {28.5f }, "glow", 0},            // creative streaks, halation and bloom on scene light
   { {28.5f }, "primaries", 0},
   { {29.0f }, "nlmeans", 0},         // signal processing (denoising)
                                      //    -> needs a signal as scene-referred as possible (even if it works in Lab)
@@ -482,6 +484,7 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
   { { 28.5f }, "censorize", 0 },
   { { 28.5f }, "negadoctor", 0 },   // Cineon film encoding comes after scanner input color profile
   { { 28.5f }, "blurs", 0 },        // physically-accurate blurs (motion and lens)
+  { { 28.5f }, "glow", 0 },         // creative streaks, halation and bloom on scene light
   { { 28.5f }, "primaries", 0},
   { { 29.0f }, "nlmeans", 0 },      // signal processing (denoising)
                                     //    -> needs a signal as scene-referred as possible (even if it works in Lab)
@@ -610,6 +613,7 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
   { { 28.5f }, "censorize", 0 },
   { { 28.5f }, "negadoctor", 0 },   // Cineon film encoding comes after scanner input color profile
   { { 28.5f }, "blurs", 0 },        // physically-accurate blurs (motion and lens)
+  { { 28.5f }, "glow", 0 },         // creative streaks, halation and bloom on scene light
   { { 28.5f }, "primaries", 0},
   { { 29.0f }, "nlmeans", 0 },      // signal processing (denoising)
                                     //    -> needs a signal as scene-referred as possible (even if it works in Lab)
@@ -779,6 +783,7 @@ void dt_ioppr_migrate_legacy_iop_order_list(GList *iop_order_list)
   _insert_before_after(iop_order_list, "demosaic", "demosaicscale", FALSE);
   _insert_before_after(iop_order_list, "colorbalance", "colorharmonizer", TRUE);
   _insert_before_after(iop_order_list, "lens", "distortion", FALSE);
+  _insert_before_after(iop_order_list, "blurs", "glow", FALSE);
 }
 
 static dt_iop_order_t _ioppr_get_default_iop_order_version(const dt_imgid_t imgid)
