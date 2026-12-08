@@ -325,6 +325,167 @@ void dt_dng_opcode_process_opcode_list_3(uint8_t *buf, uint32_t buf_size, dt_ima
   }
 }
 
+/* ProfileGainTableMap payloads follow the byte order of their file, unlike
+   opcode lists, which are always big-endian. */
+typedef struct _gtm_reader_t
+{
+  const uint8_t *buf;
+  size_t size;
+  size_t pos;
+  gboolean big_endian;
+  gboolean error;
+} _gtm_reader_t;
+
+static const uint8_t *_gtm_take(_gtm_reader_t *r, const size_t n)
+{
+  if(r->error || r->size - r->pos < n)
+  {
+    r->error = TRUE;
+    return NULL;
+  }
+  const uint8_t *p = r->buf + r->pos;
+  r->pos += n;
+  return p;
+}
+
+static uint16_t _gtm_u16(_gtm_reader_t *r)
+{
+  const uint8_t *p = _gtm_take(r, 2);
+  if(!p) return 0;
+  return r->big_endian ? (uint16_t)(p[0] << 8 | p[1]) : (uint16_t)(p[1] << 8 | p[0]);
+}
+
+static uint32_t _gtm_u32(_gtm_reader_t *r)
+{
+  const uint8_t *p = _gtm_take(r, 4);
+  if(!p) return 0;
+  uint32_t v;
+  memcpy(&v, p, sizeof(v));
+  return r->big_endian ? GUINT32_FROM_BE(v) : GUINT32_FROM_LE(v);
+}
+
+static float _gtm_f32(_gtm_reader_t *r)
+{
+  union { uint32_t u; float f; } v = { .u = _gtm_u32(r) };
+  return v.f;
+}
+
+static double _gtm_f64(_gtm_reader_t *r)
+{
+  const uint8_t *p = _gtm_take(r, 8);
+  if(!p) return 0.0;
+  union { guint64 u; double d; } v;
+  memcpy(&v.u, p, sizeof(v.u));
+  v.u = r->big_endian ? GUINT64_FROM_BE(v.u) : GUINT64_FROM_LE(v.u);
+  return v.d;
+}
+
+static float _gtm_half_to_float(const uint16_t h)
+{
+  const int exponent = (h >> 10) & 0x1f;
+  const int mantissa = h & 0x3ff;
+  const float sign = (h & 0x8000) ? -1.0f : 1.0f;
+  if(exponent == 0) return sign * ldexpf((float)mantissa, -24);
+  if(exponent == 31) return mantissa ? NAN : sign * INFINITY;
+  return sign * ldexpf((float)(mantissa | 0x400), exponent - 25);
+}
+
+size_t dt_dng_gain_table_map_size(const dt_dng_gain_table_map_t *gtm)
+{
+  return sizeof(dt_dng_gain_table_map_t)
+    + sizeof(float) * (size_t)gtm->points_v * gtm->points_h * gtm->points_n;
+}
+
+dt_dng_gain_table_map_t *dt_dng_gain_table_map_parse(const uint8_t *buf,
+                                                     const size_t size,
+                                                     const gboolean big_endian,
+                                                     const gboolean version2)
+{
+  _gtm_reader_t r = { .buf = buf, .size = size, .big_endian = big_endian };
+
+  const uint32_t points_v = _gtm_u32(&r);
+  const uint32_t points_h = _gtm_u32(&r);
+  const double spacing_v = _gtm_f64(&r);
+  const double spacing_h = _gtm_f64(&r);
+  const double origin_v = _gtm_f64(&r);
+  const double origin_h = _gtm_f64(&r);
+  const uint32_t points_n = _gtm_u32(&r);
+  float weights[5];
+  for(int k = 0; k < 5; k++) weights[k] = _gtm_f32(&r);
+
+  // ProfileGainTableMap2 adds the gains' data type, a gamma applied to the
+  // table input, and the range that integer gains are scaled to
+  uint32_t data_type = 3;
+  float gamma = 1.0f, gain_min = 1.0f, gain_max = 1.0f;
+  if(version2)
+  {
+    data_type = _gtm_u32(&r);
+    gamma = _gtm_f32(&r);
+    gain_min = _gtm_f32(&r);
+    gain_max = _gtm_f32(&r);
+  }
+
+  // 2^24 entries bound the allocation at 64 MiB; Apple writes 48x64x257
+  const uint64_t count = (uint64_t)points_v * points_h * points_n;
+  const size_t value_size = data_type == 0 ? 1 : data_type <= 2 ? 2 : 4;
+  gboolean valid = !r.error
+    && points_v >= 1 && points_h >= 1 && points_n >= 1
+    && count <= (1u << 24)
+    && data_type <= 3
+    && isfinite(spacing_v) && spacing_v > 0.0
+    && isfinite(spacing_h) && spacing_h > 0.0
+    && isfinite(origin_v) && isfinite(origin_h)
+    && isfinite(gamma) && gamma > 0.0f
+    && isfinite(gain_min) && isfinite(gain_max)
+    && r.size - r.pos >= count * value_size;
+  for(int k = 0; k < 5; k++) valid = valid && isfinite(weights[k]);
+  if(!valid)
+  {
+    dt_print(DT_DEBUG_IMAGEIO,
+             "[dng_opcode] ProfileGainTableMap%s rejected: malformed payload of %zu bytes",
+             version2 ? "2" : "", size);
+    return NULL;
+  }
+
+  dt_dng_gain_table_map_t *gtm =
+    g_try_malloc(sizeof(dt_dng_gain_table_map_t) + sizeof(float) * count);
+  if(!gtm) return NULL;
+
+  gtm->points_v = points_v;
+  gtm->points_h = points_h;
+  gtm->points_n = points_n;
+  gtm->spacing_v = spacing_v;
+  gtm->spacing_h = spacing_h;
+  gtm->origin_v = origin_v;
+  gtm->origin_h = origin_h;
+  for(int k = 0; k < 5; k++) gtm->input_weights[k] = weights[k];
+  gtm->gamma = gamma;
+
+  for(uint64_t i = 0; i < count; i++)
+  {
+    float g;
+    switch(data_type)
+    {
+      case 0:
+        g = gain_min + (gain_max - gain_min) * (*_gtm_take(&r, 1) / 255.0f);
+        break;
+      case 1:
+        g = gain_min + (gain_max - gain_min) * (_gtm_u16(&r) / 65535.0f);
+        break;
+      case 2:
+        g = _gtm_half_to_float(_gtm_u16(&r));
+        break;
+      default:
+        g = _gtm_f32(&r);
+        break;
+    }
+    // ten stops either way keeps every product finite; Apple's own gains
+    // stay within about six
+    gtm->gains[i] = isfinite(g) ? CLAMPF(g, 1.0f / 1024.0f, 1024.0f) : 1.0f;
+  }
+  return gtm;
+}
+
 /* GainMap application, shared by demosaic (CFA raws) and rawprepare (linear DNGs).
    Both see the data as three colour planes, which is the stage OpcodeList3 is
    defined for, so neither needs any CFA logic. */

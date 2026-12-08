@@ -120,6 +120,8 @@ static void _image_cache_allocate(void *data,
     g_free(img->profile_hsm_data);
     img->profile_hsm_data = NULL;
     img->profile_hsm_data_size = img->profile_hsm_hue_div = img->profile_hsm_sat_div = img->profile_hsm_val_div = img->profile_hsm_encoding = 0;
+    g_free(img->dng_gain_table_map);
+    img->dng_gain_table_map = NULL;
     img->version = sqlite3_column_int(stmt, 24);
     img->raw_black_level = sqlite3_column_int(stmt, 25);
     for(uint8_t i = 0; i < 4; i++) img->raw_black_level_separate[i] = 0;
@@ -211,6 +213,7 @@ static void _image_cache_deallocate(void *data, dt_cache_entry_t *entry)
   g_free(img->profile_hsm_data);
   g_list_free_full(img->dng_gain_maps, g_free);
   g_list_free_full(img->dng_gain_maps_opcode3, g_free);
+  g_free(img->dng_gain_table_map);
   g_free(img);
   entry->data = NULL;
 }

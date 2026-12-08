@@ -1674,6 +1674,61 @@ static void _check_profile_look_table(Exiv2::ExifData &exifData,
   }
 }
 
+// looked up by number: exiv2 releases before 0.28 do not know their names
+#define DNG_TAG_PROFILE_GAIN_TABLE_MAP 0xcd2d
+#define DNG_TAG_PROFILE_GAIN_TABLE_MAP2 0xcd40
+
+static gboolean _read_gain_table_map(Exiv2::ExifData &exifData,
+                                     dt_image_t *img,
+                                     const uint16_t tag,
+                                     const char *group,
+                                     const gboolean big_endian)
+{
+  Exiv2::ExifData::const_iterator pos =
+    exifData.findKey(Exiv2::ExifKey(tag, group));
+  if(pos == exifData.end() || pos->size() == 0) return FALSE;
+
+  uint8_t *data = (uint8_t *)g_try_malloc(pos->size());
+  if(!data) return FALSE;
+  pos->copy(data, Exiv2::invalidByteOrder);
+  const gboolean version2 = tag == DNG_TAG_PROFILE_GAIN_TABLE_MAP2;
+  img->dng_gain_table_map =
+    dt_dng_gain_table_map_parse(data, pos->size(), big_endian, version2);
+  g_free(data);
+
+  const dt_dng_gain_table_map_t *gtm = img->dng_gain_table_map;
+  if(gtm)
+    dt_print(DT_DEBUG_IMAGEIO,
+             "[exif] `%s` has ProfileGainTableMap%s in %s: %ux%ux%u, gamma %.3f",
+             img->filename, version2 ? "2" : "", group,
+             gtm->points_v, gtm->points_h, gtm->points_n, gtm->gamma);
+  return gtm != NULL;
+}
+
+static void _check_gain_table_map(Exiv2::ExifData &exifData,
+                                  dt_image_t *img,
+                                  const Exiv2::ByteOrder byte_order)
+{
+  g_free(img->dng_gain_table_map);
+  img->dng_gain_table_map = NULL;
+
+  const gboolean big_endian = byte_order == Exiv2::bigEndian;
+
+  // the newer tag wins. It belongs to the camera profile, so it is in IFD 0;
+  // the older one is in the raw IFD, a SubIFD when IFD 0 holds a preview
+  if(_read_gain_table_map(exifData, img, DNG_TAG_PROFILE_GAIN_TABLE_MAP2,
+                          "Image", big_endian))
+    return;
+
+  static const char *groups[] = { "Image", "SubImage1", "SubImage2", "SubImage3",
+                                  "SubImage4", "SubImage5", "SubImage6",
+                                  "SubImage7", "SubImage8", "SubImage9" };
+  for(size_t k = 0; k < G_N_ELEMENTS(groups); k++)
+    if(_read_gain_table_map(exifData, img, DNG_TAG_PROFILE_GAIN_TABLE_MAP,
+                            groups[k], big_endian))
+      return;
+}
+
 static gboolean _check_dng_opcodes(Exiv2::ExifData &exifData,
                                    dt_image_t *img)
 {
@@ -2134,6 +2189,7 @@ void dt_exif_img_check_additional_tags(dt_image_t *img,
       gboolean blended = FALSE;
       const int sel_illu = _check_forward_matrix(exifData, img, weights, &blended);
       _check_profile_look_table(exifData, img, sel_illu, blended ? weights : NULL);
+      _check_gain_table_map(exifData, img, image->byteOrder());
       _check_highlight_preservation(exifData, img);
       _check_shading_compensation(exifData, img);
     }

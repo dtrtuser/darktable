@@ -44,6 +44,35 @@ typedef struct dt_dng_gain_map_t
   float map_gain[];
 } dt_dng_gain_map_t;
 
+/* ProfileGainTableMap (DNG 1.6, tag 0xCD2D) or ProfileGainTableMap2 (DNG 1.7,
+   tag 0xCD40): a spatially varying gain looked up by a weighted sum of the
+   pixel's linear ProPhoto RGB, Apple ProRAW's local tone mapping. Integer and
+   half-float gains are converted to float on parsing. */
+typedef struct dt_dng_gain_table_map_t
+{
+  uint32_t points_v;
+  uint32_t points_h;
+  uint32_t points_n;
+  float spacing_v;
+  float spacing_h;
+  float origin_v;
+  float origin_h;
+  // red, green, blue, minimum and maximum of the three
+  float input_weights[5];
+  float gamma;
+  float gains[];  // points_v * points_h * points_n, the table index varying fastest
+} dt_dng_gain_table_map_t;
+
+size_t dt_dng_gain_table_map_size(const dt_dng_gain_table_map_t *gtm);
+
+/* Parse the payload of either tag. big_endian is the byte order of the file
+   the tag came from, as the payload follows it. Returns a g_malloc()ed map, or
+   NULL if the payload is malformed. */
+dt_dng_gain_table_map_t *dt_dng_gain_table_map_parse(const uint8_t *buf,
+                                                     const size_t size,
+                                                     const gboolean big_endian,
+                                                     const gboolean version2);
+
 void dt_dng_opcode_process_opcode_list_2(uint8_t *buf, uint32_t size, dt_image_t *img);
 void dt_dng_opcode_process_opcode_list_3(uint8_t *buf, uint32_t size, dt_image_t *img);
 
