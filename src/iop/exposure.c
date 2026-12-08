@@ -356,9 +356,17 @@ void reload_defaults(dt_iop_module_t *self)
   if(scene_raw && self->multi_priority == 0)
   {
     const gboolean mono = dt_image_is_monochrome(&self->dev->image_storage);
+    const float baseline = self->dev->image_storage.dng_baseline_exposure;
+    // the embedded tone map (gaintablemap, on by default) already places the
+    // midtones, so the generic boost on top would leave the image about a
+    // stop brighter than the camera's own render. Not with a negative
+    // BaselineExposure: DNG readers apply that as a curve keeping white at
+    // white, not as the linear cut done here, and the boost offsets some of it
+    const gboolean tone_map =
+      self->dev->image_storage.dng_gain_table_map != NULL && baseline >= 0.0f;
     // DNG BaselineExposure states how much the raw data has to be pushed
     // relative to a typical camera, so it adds to the generic boost
-    d->exposure = (mono ? 0.0f : 0.7f) + self->dev->image_storage.dng_baseline_exposure;
+    d->exposure = (mono || tone_map ? 0.0f : 0.7f) + baseline;
     d->black =    mono ? 0.0f : -0.000244140625f;
     d->compensate_exposure_bias = TRUE;
   }
