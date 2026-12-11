@@ -59,6 +59,11 @@ typedef struct dt_iop_glow_gui_data_t
 typedef struct dt_iop_glow_global_data_t
 {
   int kernel_glow_extract;
+  int kernel_glow_rotate;
+  int kernel_glow_blur_columns_t;
+  int kernel_glow_trail;
+  int kernel_glow_unrotate;
+  int kernel_glow_accumulate;
   int kernel_glow_add;
 } dt_iop_glow_global_data_t;
 
@@ -295,13 +300,18 @@ static inline void _bilinear_zero(const float *const restrict buf,
 // three box blurs along one axis approximate a gaussian of sigma. Used
 // instead of dt_gaussian, whose recursive filter has tails heavy enough at
 // these radii to give a round light a diamond-shaped halo.
+static inline int _box_radius(const float sigma)
+{
+  return (int)floorf(0.5f * sqrtf(4.f * sigma * sigma + 1.f) - 0.5f);
+}
+
 static void _blur_axis(float *const restrict buf,
                        const int w,
                        const int h,
                        const float sigma,
                        const gboolean vertical)
 {
-  const int radius = (int)floorf(0.5f * sqrtf(4.f * sigma * sigma + 1.f) - 0.5f);
+  const int radius = _box_radius(sigma);
   if(radius < 1) return;
   const float norm = 1.f / (2 * radius + 1);
   const int lines = vertical ? w : h;
@@ -600,9 +610,121 @@ void process(dt_iop_module_t *self,
 }
 
 #ifdef HAVE_OPENCL
-// the full-resolution passes run on the device; the work buffer is small,
-// so it comes back to the host for the spreading, which is shared with the
-// CPU path and gives the same glow
+// three box blurs along each axis of the w x h buffer in, into out, as
+// _gaussian() does. tmp1, tmp2 and tmp3 are scratch of the same size.
+static cl_int _gaussian_cl(const int devid,
+                           const dt_iop_glow_global_data_t *gd,
+                           cl_mem in,
+                           cl_mem out,
+                           cl_mem tmp1,
+                           cl_mem tmp2,
+                           cl_mem tmp3,
+                           const int w,
+                           const int h,
+                           const float sigma)
+{
+  const int radius = MAX(_box_radius(sigma), 0);
+  const float norm = 1.f / (2 * radius + 1);
+  cl_int err = dt_opencl_enqueue_kernel_1d_args(devid, gd->kernel_glow_blur_columns_t, w,
+                                                CLARG(in), CLARG(tmp1), CLARG(tmp2), CLARG(tmp3),
+                                                CLARG(w), CLARG(h), CLARG(radius), CLARG(norm));
+  if(err != CL_SUCCESS) return err;
+  return dt_opencl_enqueue_kernel_1d_args(devid, gd->kernel_glow_blur_columns_t, h,
+                                          CLARG(tmp3), CLARG(tmp1), CLARG(tmp2), CLARG(out),
+                                          CLARG(h), CLARG(w), CLARG(radius), CLARG(norm));
+}
+
+// the device version of _glow_spread(), from dev_glow into dev_res
+static cl_int _glow_spread_cl(const int devid,
+                              const dt_iop_glow_global_data_t *gd,
+                              cl_mem dev_glow,
+                              cl_mem dev_res,
+                              const int ww,
+                              const int wh,
+                              const dt_iop_glow_data_t *d,
+                              const _glow_geometry_t *g)
+{
+  cl_int err = DT_OPENCL_DEFAULT_ERROR;
+  const float f = (float)g->factor;
+  cl_mem tmp[4] = { NULL, NULL, NULL, NULL };
+
+  if(d->style == DT_GLOW_STREAK || d->style == DT_GLOW_MOTION)
+  {
+    // as _glow_line(), with the trail and the perpendicular blur swapped:
+    // both are linear and run along different axes, so they commute, and
+    // blurring first leaves the buffer u-major for a coalesced trail
+    const float angle = d->direction * (M_PI_F / 180.f);
+    const float c = cosf(angle);
+    const float s = sinf(angle);
+    const int rw = (int)ceilf(ww * fabsf(c) + wh * fabsf(s)) + 2;
+    const int rh = (int)ceilf(ww * fabsf(s) + wh * fabsf(c)) + 2;
+    const float a = expf(-1.f / fmaxf(g->length / f, 1e-3f));
+    const int two_sided = d->style == DT_GLOW_STREAK;
+    const int radius = MAX(_box_radius(g->sigma_perp / f), 0);
+    const float norm = 1.f / (2 * radius + 1);
+
+    for(int k = 0; k < 4; k++)
+    {
+      tmp[k] = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * rw * rh);
+      if(!tmp[k]) goto error;
+    }
+
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_glow_rotate, rw, rh,
+                                           CLARG(dev_glow), CLARG(tmp[0]), CLARG(ww), CLARG(wh),
+                                           CLARG(rw), CLARG(rh), CLARG(c), CLARG(s));
+    if(err != CL_SUCCESS) goto error;
+    err = dt_opencl_enqueue_kernel_1d_args(devid, gd->kernel_glow_blur_columns_t, rw,
+                                           CLARG(tmp[0]), CLARG(tmp[1]), CLARG(tmp[2]), CLARG(tmp[3]),
+                                           CLARG(rw), CLARG(rh), CLARG(radius), CLARG(norm));
+    if(err != CL_SUCCESS) goto error;
+    err = dt_opencl_enqueue_kernel_1d_args(devid, gd->kernel_glow_trail, rh,
+                                           CLARG(tmp[3]), CLARG(tmp[0]), CLARG(rw), CLARG(rh),
+                                           CLARG(a), CLARG(two_sided));
+    if(err != CL_SUCCESS) goto error;
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_glow_unrotate, ww, wh,
+                                           CLARG(tmp[3]), CLARG(dev_res), CLARG(ww), CLARG(wh),
+                                           CLARG(rw), CLARG(rh), CLARG(c), CLARG(s));
+  }
+  else
+  {
+    // as _glow_iso()
+    static const float hal_scale[3] = { 1.f, 0.6f, 0.35f };
+    static const float hal_weight[3] = { 1.f, 0.45f, 0.1f };
+    static const float bloom_scale[3] = { 0.25f, 0.75f, 2.f };
+    static const float bloom_weight[3] = { 0.5f, 0.3f, 0.2f };
+    const gboolean halation = d->style == DT_GLOW_HALATION;
+    const int npix = ww * wh;
+
+    for(int k = 0; k < 4; k++)
+    {
+      tmp[k] = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * npix);
+      if(!tmp[k]) goto error;
+    }
+
+    for(int n = 0; n < 3; n++)
+    {
+      const float sigma = g->sigma_iso / f * (halation ? hal_scale[n] : bloom_scale[n]);
+      dt_aligned_pixel_t weight = { 0.f, 0.f, 0.f, 0.f };
+      if(halation)
+        weight[n] = hal_weight[n];
+      else
+        weight[0] = weight[1] = weight[2] = weight[3] = bloom_weight[n];
+      const int first = n == 0;
+
+      err = _gaussian_cl(devid, gd, dev_glow, tmp[3], tmp[0], tmp[1], tmp[2], ww, wh, sigma);
+      if(err != CL_SUCCESS) goto error;
+      err = dt_opencl_enqueue_kernel_1d_args(devid, gd->kernel_glow_accumulate, npix,
+                                             CLARG(dev_res), CLARG(tmp[3]), CLARG(npix),
+                                             CLARG(weight), CLARG(first));
+      if(err != CL_SUCCESS) goto error;
+    }
+  }
+
+error:
+  for(int k = 0; k < 4; k++) dt_opencl_release_mem_object(tmp[k]);
+  return err;
+}
+
 int process_cl(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece,
                cl_mem dev_in,
@@ -613,7 +735,7 @@ int process_cl(dt_iop_module_t *self,
   const dt_iop_glow_data_t *d = piece->data;
   const dt_iop_glow_global_data_t *const gd = self->global_data;
   const int devid = piece->pipe->devid;
-  cl_int err = DT_OPENCL_SYSMEM_ALLOCATION;
+  cl_int err = DT_OPENCL_DEFAULT_ERROR;
 
   const _glow_geometry_t g = _glow_geometry(d, piece, roi_in->scale);
   const int ww = (roi_in->width + g.factor - 1) / g.factor;
@@ -632,34 +754,29 @@ int process_cl(dt_iop_module_t *self,
   _luminance_coeffs(piece, lum);
   _glow_tint(d, lum, tint);
 
-  float *work = dt_alloc_align_float((size_t)4 * ww * wh);
-  cl_mem dev_work = dt_opencl_alloc_device(devid, ww, wh, sizeof(float) * 4);
-  if(!work || !dev_work) goto cleanup;
+  cl_mem dev_glow = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * ww * wh);
+  cl_mem dev_res = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * ww * wh);
+  if(!dev_glow || !dev_res) goto cleanup;
 
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_glow_extract, ww, wh,
-                                         CLARG(dev_in), CLARG(dev_work),
+                                         CLARG(dev_in), CLARG(dev_glow),
                                          CLARG(width), CLARG(height), CLARG(ww), CLARG(wh),
                                          CLARG(factor), CLARG(threshold), CLARG(knee),
                                          CLARG(lum[0]), CLARG(lum[1]), CLARG(lum[2]));
   if(err != CL_SUCCESS) goto cleanup;
 
-  err = dt_opencl_copy_image_to_host(devid, work, dev_work, ww, wh, sizeof(float) * 4);
-  if(err != CL_SUCCESS) goto cleanup;
-
-  _glow_spread(work, ww, wh, d, &g);
-
-  err = dt_opencl_write_host_to_image(devid, work, dev_work, ww, wh, sizeof(float) * 4);
+  err = _glow_spread_cl(devid, gd, dev_glow, dev_res, ww, wh, d, &g);
   if(err != CL_SUCCESS) goto cleanup;
 
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_glow_add, owidth, oheight,
-                                         CLARG(dev_in), CLARG(dev_work), CLARG(dev_out),
+                                         CLARG(dev_in), CLARG(dev_res), CLARG(dev_out),
                                          CLARG(owidth), CLARG(oheight), CLARG(ox), CLARG(oy),
                                          CLARG(ww), CLARG(wh), CLARG(factor),
                                          CLARG(tint[0]), CLARG(tint[1]), CLARG(tint[2]));
 
 cleanup:
-  dt_free_align(work);
-  dt_opencl_release_mem_object(dev_work);
+  dt_opencl_release_mem_object(dev_glow);
+  dt_opencl_release_mem_object(dev_res);
   return err;
 }
 
@@ -669,6 +786,11 @@ void init_global(dt_iop_module_so_t *self)
   dt_iop_glow_global_data_t *gd = malloc(sizeof(dt_iop_glow_global_data_t));
   self->data = gd;
   gd->kernel_glow_extract = dt_opencl_create_kernel(program, "glow_extract");
+  gd->kernel_glow_rotate = dt_opencl_create_kernel(program, "glow_rotate");
+  gd->kernel_glow_blur_columns_t = dt_opencl_create_kernel(program, "glow_blur_columns_t");
+  gd->kernel_glow_trail = dt_opencl_create_kernel(program, "glow_trail");
+  gd->kernel_glow_unrotate = dt_opencl_create_kernel(program, "glow_unrotate");
+  gd->kernel_glow_accumulate = dt_opencl_create_kernel(program, "glow_accumulate");
   gd->kernel_glow_add = dt_opencl_create_kernel(program, "glow_add");
 }
 
@@ -676,6 +798,11 @@ void cleanup_global(dt_iop_module_so_t *self)
 {
   const dt_iop_glow_global_data_t *gd = self->data;
   dt_opencl_free_kernel(gd->kernel_glow_extract);
+  dt_opencl_free_kernel(gd->kernel_glow_rotate);
+  dt_opencl_free_kernel(gd->kernel_glow_blur_columns_t);
+  dt_opencl_free_kernel(gd->kernel_glow_trail);
+  dt_opencl_free_kernel(gd->kernel_glow_unrotate);
+  dt_opencl_free_kernel(gd->kernel_glow_accumulate);
   dt_opencl_free_kernel(gd->kernel_glow_add);
   free(self->data);
   self->data = NULL;
