@@ -798,11 +798,6 @@ static inline double _percentile_d(double *const v, const size_t n, const double
   return _percentile_sorted_d(v, n, q);
 }
 
-static inline double _median3(const double v[3])
-{
-  return fmax(fmin(v[0], v[1]), fmin(fmax(v[0], v[1]), v[2]));
-}
-
 // The lowest-chroma HD_BOUNDS_CHROMA_QUANTILE of a band, with chroma read
 // on each channel's offset divided by `gamma` (its provisional span). Fills
 // sel with the selected row indices and returns their median chroma, or a
@@ -970,19 +965,16 @@ static void _measure_bounds(float *const grid[3], const size_t ncells,
     // channels differ in density range
     const double reach_f = ((lf[0] - cf[0]) + (lf[1] - cf[1]) + (lf[2] - cf[2])) / total;
     const double reach_c = ((lc[0] - cc[0]) + (lc[1] - cc[1]) + (lc[2] - cc[2])) / total;
-    // offset by the base's mean-minus-median, the placement NegPy's print
-    // constants are tuned to
-    const double shift = (cc[0] + cc[1] + cc[2] - 3.0 * _median3(cc)) / total;
     for(int c = 0; c < 3; c++)
     {
-      floors[c] = cf[c] + (reach_f + shift) * spans[c];
-      ceils[c] = cc[c] + (reach_c + shift) * spans[c];
+      floors[c] = cf[c] + reach_f * spans[c];
+      ceils[c] = cc[c] + reach_c * spans[c];
     }
   }
   else
   {
     const double mean_lf = (lf[0] + lf[1] + lf[2]) / 3.0, mean_lc = (lc[0] + lc[1] + lc[2]) / 3.0;
-    const double mean_cf = _median3(cf), mean_cc = _median3(cc);
+    const double mean_cf = (cf[0] + cf[1] + cf[2]) / 3.0, mean_cc = (cc[0] + cc[1] + cc[2]) / 3.0;
     for(int c = 0; c < 3; c++)
     {
       floors[c] = mean_lf + (cf[c] - mean_cf);
