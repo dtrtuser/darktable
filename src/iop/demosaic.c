@@ -250,6 +250,21 @@ typedef struct dt_iop_demosaic_global_data_t
   int kernel_rcd_step_4_1;
   int kernel_rcd_step_4_2;
   int kernel_rcd_step_4_3;
+  int kernel_fddm_mosaic;
+  int kernel_fddm_luma;
+  int kernel_fddm_slopes;
+  int kernel_fddm_edge_blur;
+  int kernel_fddm_tensor;
+  int kernel_fddm_residual;
+  int kernel_fddm_fringes;
+  int kernel_fddm_envelope;
+  int kernel_fddm_window;
+  int kernel_fddm_repair;
+  int kernel_fddm_output;
+  int kernel_fddm_rows[2]; // Bayer, X-Trans
+  int kernel_fddm_columns[2]; // Bayer, X-Trans
+  int kernel_fddm_leak[2]; // Bayer, X-Trans
+  int kernel_fddm_combine[2]; // Bayer, X-Trans
   int kernel_amaze_init;
   int kernel_amaze_grad;
   int kernel_amaze_cd;
@@ -675,6 +690,10 @@ static gboolean _tiling_requirements(dt_iop_module_t *self,
   // the OpenCL Markesteijn code works in internal bands using about this much for its buffers
   if(gpu && (method == DT_IOP_DEMOSAIC_MARKESTEIJN || method == DT_IOP_DEMOSAIC_MARKESTEIJN_3))
     avail -= (int64_t)256 * DT_MEGA;
+
+  // and so does the FDDM code
+  if(gpu && (method == DT_IOP_DEMOSAIC_FDDM || method == DT_IOP_DEMOSAIC_FDDM_XTRANS))
+    avail -= (int64_t)FDDM_CL_MEMORY;
 
   int64_t untiled_avail = avail;
   if(dual) untiled_avail -= psize * 5;
@@ -1329,6 +1348,18 @@ int process_cl(dt_iop_module_t *self,
   const gboolean do_capture = !passthru && !run_fast && !show_dual && d->cs_enabled;
   const gboolean greens = is_bayer && d->green_eq != DT_IOP_GREEN_EQ_NO && no_masking && !run_fast && !true_monochrome;
 
+  const gboolean is_fddm = method == DT_IOP_DEMOSAIC_FDDM || method == DT_IOP_DEMOSAIC_FDDM_XTRANS;
+  // the color denoising has no OpenCL code yet
+  if(is_fddm && d->color_denoise > 0.0f && no_masking && !run_fast)
+  {
+    dt_opencl_release_mem_object(dev_xtrans);
+    return DT_OPENCL_PROCESS_CL;
+  }
+  const dt_iop_buffer_dsc_t *const dsc = &pipe->dsc;
+  dt_aligned_pixel_t wb = { 1.0f, 1.0f, 1.0f, 1.0f };
+  if(dsc->temperature.enabled)
+    for_three_channels(c) wb[c] = dsc->temperature.coeffs[c];
+
   if(do_capture)
   {
     gboolean autotune = d->cs_enabled && d->cs_radius == 0.0f && !dt_image_altered(img->id);
@@ -1478,6 +1509,8 @@ int process_cl(dt_iop_module_t *self,
         err = process_vng_cl(self, piece, t_in, t_high, dev_xtrans, xtrans, iwidth, t_rows, filters, 0, FALSE);
       else if(method == DT_IOP_DEMOSAIC_MARKESTEIJN || method == DT_IOP_DEMOSAIC_MARKESTEIJN_3)
         err = process_markesteijn_cl(self, piece, t_in, t_high, dev_xtrans, xtrans, iwidth, t_rows);
+      else if(is_fddm)
+        err = process_fddm_cl(self, piece, t_in, t_high, xtrans, iwidth, t_rows, filters, d->noise_a, d->noise_b, wb);
 
       if(err != CL_SUCCESS) goto finish;
 
@@ -1676,6 +1709,27 @@ void init_global(dt_iop_module_so_t *self)
   gd->kernel_lmmse_refine_rb_at_g = dt_opencl_create_kernel(lmmse, "lmmse_refine_rb_at_g");
   gd->kernel_lmmse_refine_rb_at_rb = dt_opencl_create_kernel(lmmse, "lmmse_refine_rb_at_rb");
   gd->kernel_lmmse_output = dt_opencl_create_kernel(lmmse, "lmmse_output");
+  const int fddm = 54; // from programs.conf
+  gd->kernel_fddm_mosaic = dt_opencl_create_kernel(fddm, "fddm_mosaic");
+  gd->kernel_fddm_luma = dt_opencl_create_kernel(fddm, "fddm_luma");
+  gd->kernel_fddm_slopes = dt_opencl_create_kernel(fddm, "fddm_slopes");
+  gd->kernel_fddm_edge_blur = dt_opencl_create_kernel(fddm, "fddm_edge_blur");
+  gd->kernel_fddm_tensor = dt_opencl_create_kernel(fddm, "fddm_tensor");
+  gd->kernel_fddm_residual = dt_opencl_create_kernel(fddm, "fddm_residual");
+  gd->kernel_fddm_fringes = dt_opencl_create_kernel(fddm, "fddm_fringes");
+  gd->kernel_fddm_envelope = dt_opencl_create_kernel(fddm, "fddm_envelope");
+  gd->kernel_fddm_window = dt_opencl_create_kernel(fddm, "fddm_window");
+  gd->kernel_fddm_repair = dt_opencl_create_kernel(fddm, "fddm_repair");
+  gd->kernel_fddm_output = dt_opencl_create_kernel(fddm, "fddm_output");
+  gd->kernel_fddm_rows[0] = dt_opencl_create_kernel(fddm, "fddm_rows_bayer");
+  gd->kernel_fddm_rows[1] = dt_opencl_create_kernel(fddm, "fddm_rows_xtrans");
+  gd->kernel_fddm_columns[0] = dt_opencl_create_kernel(fddm, "fddm_columns_bayer");
+  gd->kernel_fddm_columns[1] = dt_opencl_create_kernel(fddm, "fddm_columns_xtrans");
+  gd->kernel_fddm_leak[0] = dt_opencl_create_kernel(fddm, "fddm_leak_bayer");
+  gd->kernel_fddm_leak[1] = dt_opencl_create_kernel(fddm, "fddm_leak_xtrans");
+  gd->kernel_fddm_combine[0] = dt_opencl_create_kernel(fddm, "fddm_combine_bayer");
+  gd->kernel_fddm_combine[1] = dt_opencl_create_kernel(fddm, "fddm_combine_xtrans");
+
   gd->kernel_demosaic_box3 = dt_opencl_create_kernel(rcd, "demosaic_box3");
   gd->kernel_write_blended_dual  = dt_opencl_create_kernel(rcd, "write_blended_dual");
 
@@ -1734,6 +1788,24 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_rcd_step_4_1);
   dt_opencl_free_kernel(gd->kernel_rcd_step_4_2);
   dt_opencl_free_kernel(gd->kernel_rcd_step_4_3);
+  dt_opencl_free_kernel(gd->kernel_fddm_mosaic);
+  dt_opencl_free_kernel(gd->kernel_fddm_luma);
+  dt_opencl_free_kernel(gd->kernel_fddm_slopes);
+  dt_opencl_free_kernel(gd->kernel_fddm_edge_blur);
+  dt_opencl_free_kernel(gd->kernel_fddm_tensor);
+  dt_opencl_free_kernel(gd->kernel_fddm_residual);
+  dt_opencl_free_kernel(gd->kernel_fddm_fringes);
+  dt_opencl_free_kernel(gd->kernel_fddm_envelope);
+  dt_opencl_free_kernel(gd->kernel_fddm_window);
+  dt_opencl_free_kernel(gd->kernel_fddm_repair);
+  dt_opencl_free_kernel(gd->kernel_fddm_output);
+  for(int i = 0; i < 2; i++)
+  {
+    dt_opencl_free_kernel(gd->kernel_fddm_rows[i]);
+    dt_opencl_free_kernel(gd->kernel_fddm_columns[i]);
+    dt_opencl_free_kernel(gd->kernel_fddm_leak[i]);
+    dt_opencl_free_kernel(gd->kernel_fddm_combine[i]);
+  }
   dt_opencl_free_kernel(gd->kernel_amaze_init);
   dt_opencl_free_kernel(gd->kernel_amaze_grad);
   dt_opencl_free_kernel(gd->kernel_amaze_cd);
@@ -1909,9 +1981,12 @@ void commit_params(dt_iop_module_t *self,
   switch(d->demosaicing_method)
   {
     case DT_IOP_DEMOSAIC_FDC:
+      piece->process_cl_ready = FALSE;
+      break;
     case DT_IOP_DEMOSAIC_FDDM:
     case DT_IOP_DEMOSAIC_FDDM_XTRANS:
-      piece->process_cl_ready = FALSE;
+      // the color denoising has no OpenCL code yet
+      piece->process_cl_ready = d->color_denoise <= 0.0f || dt_pipe_is_fast(pipe) || dt_pipe_is_preview(pipe);
       break;
     default:
       piece->process_cl_ready = TRUE;
