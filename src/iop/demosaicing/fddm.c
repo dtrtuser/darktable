@@ -2019,6 +2019,304 @@ cleanup:
   dt_free_align(scales);
 }
 
+// graphics memory for the planes of a band, also taken into account by the tiling
+#define FDDM_CL_MEMORY (512 * DT_MEGA)
+
+#ifdef HAVE_OPENCL
+#define FDDM_CL_PX 12                // padding of a band, multiples of 6 to keep the pattern in phase
+#define FDDM_CL_PY 30
+#define FDDM_CL_EXT 16
+#define FDDM_CL_REACH 16             // rows around a band that the fringes and the repair need
+
+// the following have to match the structs in demosaic_fddm.cl
+typedef struct _fddm_cl_tables_t
+{
+  int color[6][FDDM_CL_EXT];
+  float osc[6][FDDM_CL_EXT];
+  float column[6][6][2 * FDDM_RZ + 1][2]; // oscillator and low pass, per row phase and carrier
+  float re[6][6][3][6];
+  float im[6][6][3][6];
+  float dc[6][3][6];
+  float guide[6][3][6];
+  float slope[6][6][3];
+  float gz[FDDM_RZ + 1];
+  float glp[FDDM_RG + 1];                 // low pass of the guide
+  float gguide[FDDM_RG + 1];
+  float gslope[FDDM_RW + 1];
+  float gleak[FDDM_RE + 1];
+  float kgain[6];
+  float lum[3];
+} _fddm_cl_tables_t;
+
+typedef struct _fddm_cl_lines_t
+{
+  int n[FDDM_LD];
+  float taps[FDDM_LD][FDDM_LTAPS][4];     // dx, dy, weight
+  float norm[FDDM_LD][6][6][4];
+} _fddm_cl_lines_t;
+
+typedef struct _fddm_cl_noise_t
+{
+  float gauss[3];
+  float poisson[3];
+  float wb;
+  float a;
+  float b;
+  float floor;
+} _fddm_cl_noise_t;
+
+static cl_mem _fddm_cl_tables(const int devid, const _fddm_pattern_t *const p)
+{
+  _fddm_tables_t *const t = dt_alloc_aligned(sizeof(_fddm_tables_t));
+  _fddm_cl_tables_t *const c = calloc(1, sizeof(_fddm_cl_tables_t));
+  cl_mem mem = NULL;
+  if(t && c)
+  {
+    _fddm_init_tables(p, t);
+    for(int y = 0; y < 6; y++)
+    {
+      for(int x = 0; x < FDDM_CL_EXT; x++) c->color[y][x] = t->color[y][x];
+      for(int k = 0; k < p->nk; k++)
+      {
+        for(int d = -FDDM_RZ; d <= FDDM_RZ; d++)
+        {
+          float osc[2];
+          _fddm_osc(p->kfy[k] * ((y + d + 6) % 6), osc);
+          c->column[y][k][d + FDDM_RZ][0] = t->gz[abs(d)] * (osc[0] * p->kinv[k][0] - osc[1] * p->kinv[k][1]);
+          c->column[y][k][d + FDDM_RZ][1] = t->gz[abs(d)] * (osc[0] * p->kinv[k][1] + osc[1] * p->kinv[k][0]);
+        }
+        for(int i = 0; i < 3; i++)
+        {
+          memcpy(c->re[y][k][i], t->re[y][k][i], sizeof(c->re[y][k][i]));
+          memcpy(c->im[y][k][i], t->im[y][k][i], sizeof(c->im[y][k][i]));
+        }
+      }
+      for(int i = 0; i < 3; i++)
+      {
+        memcpy(c->dc[y][i], t->dc[y][i], sizeof(c->dc[y][i]));
+        memcpy(c->guide[y][i], t->guide[y][i], sizeof(c->guide[y][i]));
+      }
+    }
+    for(int f = 0; f < p->nf; f++) memcpy(c->osc[f], t->osc[f], sizeof(c->osc[f]));
+    memcpy(c->slope, t->slope, sizeof(c->slope));
+    memcpy(c->gz, t->gz, sizeof(c->gz));
+    memcpy(c->gguide, _fddm_gauss_guide, sizeof(c->gguide));
+    memcpy(c->gslope, _fddm_gauss_slope, sizeof(c->gslope));
+    memcpy(c->gleak, p->gs, sizeof(c->gleak));
+    memcpy(c->kgain, p->kgain, sizeof(c->kgain));
+    memcpy(c->lum, p->lum, sizeof(c->lum));
+    const int rl = MIN(t->rz, FDDM_RW);
+    float ls = t->gz[0];
+    for(int i = 1; i <= rl; i++) ls += 2.0f * t->gz[i];
+    for(int i = 0; i <= rl; i++) c->glp[i] = t->gz[i] / ls;
+    mem = dt_opencl_copy_host_to_device_constant(devid, sizeof(_fddm_cl_tables_t), c);
+  }
+  dt_free_align(t);
+  free(c);
+  return mem;
+}
+
+static cl_mem _fddm_cl_lines(const int devid, const _fddm_pattern_t *const p)
+{
+  _fddm_lines_t *const l = dt_alloc_aligned(sizeof(_fddm_lines_t));
+  _fddm_cl_lines_t *const c = calloc(1, sizeof(_fddm_cl_lines_t));
+  cl_mem mem = NULL;
+  if(l && c)
+  {
+    _fddm_init_lines(p, l);
+    for(int d = 0; d < FDDM_LD; d++)
+    {
+      c->n[d] = l->n[d];
+      for(int k = 0; k < l->n[d]; k++)
+      {
+        c->taps[d][k][0] = l->dx[d][k];
+        c->taps[d][k][1] = l->dy[d][k];
+        c->taps[d][k][2] = l->w[d][k];
+      }
+      for(int y = 0; y < 6; y++)
+        for(int x = 0; x < 6; x++)
+          for(int i = 0; i < 3; i++) c->norm[d][y][x][i] = l->norm[d][y][x][i];
+    }
+    mem = dt_opencl_copy_host_to_device_constant(devid, sizeof(_fddm_cl_lines_t), c);
+  }
+  dt_free_align(l);
+  free(c);
+  return mem;
+}
+
+// runs a kernel on the plane coordinates x0 <= x < x1, y0 <= y < y1
+#define FDDM_CL_RUN(kernel, x0, y0, x1, y1, ...) \
+  { \
+    const cl_int4 area = { { (x0), (y0), (x1), (y1) } }; \
+    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, area.s[2] - area.s[0], area.s[3] - area.s[1], __VA_ARGS__); \
+    if(err != CL_SUCCESS) goto error; \
+  }
+
+// the same as fddm_demosaic() followed by clipping negative values
+static cl_int process_fddm_cl(const dt_iop_module_t *self,
+                              const dt_dev_pixelpipe_iop_t *piece,
+                              cl_mem dev_in,
+                              cl_mem dev_out,
+                              const uint8_t (*const xtrans)[6],
+                              const int width,
+                              const int height,
+                              const uint32_t filters,
+                              const float noise_a,
+                              const float noise_b,
+                              const float wb[3])
+{
+  const dt_iop_demosaic_global_data_t *gd = self->global_data;
+  const int devid = piece->pipe->devid;
+  const gboolean is_xtrans = filters == 9u;
+  const _fddm_pattern_t *const pattern = is_xtrans ? &_fddm_xtrans : &_fddm_bayer;
+
+  int phx = 0;
+  int phy = 0;
+  if(!_fddm_find_phase(pattern, filters, xtrans, &phx, &phy)) return DT_OPENCL_PROCESS_CL;
+
+  const gboolean do_repair = noise_a > 0.0f || noise_b > 0.0f;
+  cl_mem mosaic = NULL;
+  cl_mem rows = NULL;
+  cl_mem carriers = NULL;
+  cl_mem lowpass = NULL;
+  cl_mem guide = NULL;
+  cl_mem slopes = NULL;
+  cl_mem luma = NULL;
+  cl_mem rgb = NULL;
+  cl_mem noise = NULL;
+  cl_mem lines = is_xtrans ? _fddm_cl_lines(devid, pattern) : NULL;
+  cl_mem tables = _fddm_cl_tables(devid, pattern);
+
+  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  if(!tables || (is_xtrans && !lines)) goto error;
+  if(do_repair)
+  {
+    _fddm_noise_t n;
+    _fddm_noise_init(&n, pattern, noise_a, noise_b, wb);
+    _fddm_cl_noise_t c = { .wb = n.wb, .a = n.a, .b = n.b, .floor = n.floor };
+    for_three_channels(i)
+    {
+      c.gauss[i] = n.gauss[i];
+      c.poisson[i] = n.poisson[i];
+    }
+    noise = dt_opencl_copy_host_to_device_constant(devid, sizeof(c), &c);
+    if(!noise) goto error;
+  }
+
+  // floats per pixel, see ROWS() and CARRIERS() in the kernels
+  const int nrows = pattern->nf + 3;
+  const int ncarriers = pattern->nk + (is_xtrans ? pattern->nk : 2);
+  const int pw = ROUNDUP(width + 2 * FDDM_CL_PX, 2);
+  const size_t row_bytes = sizeof(float) * pw * (nrows + ncarriers + 9);
+  const int max_band = (int)(FDDM_CL_MEMORY / row_bytes) - 2 * FDDM_CL_PY;
+  const int band = MIN(MAX(max_band, 48) / 6 * 6, ROUNDUP(height, 6));
+  const size_t plane = sizeof(float) * pw * (band + 2 * FDDM_CL_PY);
+
+  mosaic = dt_opencl_alloc_device_buffer(devid, plane);
+  rows = dt_opencl_alloc_device_buffer(devid, plane * nrows);
+  carriers = dt_opencl_alloc_device_buffer(devid, plane * ncarriers);
+  lowpass = dt_opencl_alloc_device_buffer(devid, plane);
+  guide = dt_opencl_alloc_device_buffer(devid, plane);
+  slopes = dt_opencl_alloc_device_buffer(devid, plane);
+  luma = dt_opencl_alloc_device_buffer(devid, plane);
+  rgb = dt_opencl_alloc_device_buffer(devid, plane * 4);
+  if(!mosaic || !rows || !carriers || !lowpass || !guide || !slopes || !luma || !rgb) goto error;
+
+  const int x0 = FDDM_CL_PX;
+  const int x1 = x0 + width;
+  for(int top = 0; top < height; top += band)
+  {
+    const int bottom = MIN(top + band, height);
+    const int row0 = top - FDDM_CL_PY; // image row of the first plane row
+    // rows that get separated, corrected and written, in plane coordinates
+    const int s0 = MAX(top - FDDM_CL_REACH, 0) - row0;
+    const int s1 = MIN(bottom + FDDM_CL_REACH, height) - row0;
+    const int f0 = MAX(top - FDDM_RZ - 1, 0) - row0;
+    const int f1 = MIN(bottom + FDDM_RZ + 1, height) - row0;
+    const int y0 = top - row0;
+    const int y1 = bottom - row0;
+
+    FDDM_CL_RUN(gd->kernel_fddm_mosaic, 0, s0 - FDDM_BORDER, pw, s1 + FDDM_BORDER,
+                CLARG(dev_in), CLARG(mosaic), CLARG(area), CLARG(pw), CLARG(width), CLARG(height), CLARG(row0));
+    FDDM_CL_RUN(gd->kernel_fddm_rows[is_xtrans], x0 - FDDM_RE, s0 - FDDM_BORDER, x1 + FDDM_RE, s1 + FDDM_BORDER,
+                CLARG(mosaic), CLARG(rows), CLARG(tables), CLARG(area), CLARG(pw), CLARG(phx), CLARG(phy));
+    FDDM_CL_RUN(gd->kernel_fddm_columns[is_xtrans], x0 - FDDM_RE, s0 - FDDM_RE, x1 + FDDM_RE, s1 + FDDM_RE,
+                CLARG(mosaic), CLARG(rows), CLARG(carriers), CLARG(lowpass), CLARG(guide), CLARG(tables),
+                CLARG(area), CLARG(pw), CLARG(phx), CLARG(phy));
+    FDDM_CL_RUN(gd->kernel_fddm_slopes, x0 / 2, s0 / 2, x1 / 2 + 1, s1 / 2 + 1,
+                CLARG(mosaic), CLARG(guide), CLARG(slopes), CLARG(tables), CLARG(area), CLARG(pw),
+                CLARG(phx), CLARG(phy));
+    FDDM_CL_RUN(gd->kernel_fddm_leak[is_xtrans], x0, s0 - FDDM_RE, x1, s1 + FDDM_RE,
+                CLARG(carriers), CLARG(guide), CLARG(rows), CLARG(tables), CLARG(area), CLARG(pw));
+    FDDM_CL_RUN(gd->kernel_fddm_combine[is_xtrans], x0, s0, x1, s1,
+                CLARG(mosaic), CLARG(carriers), CLARG(rows), CLARG(lowpass), CLARG(guide), CLARG(slopes),
+                CLARG(rgb), CLARG(tables), CLARG(area), CLARG(pw), CLARG(phx), CLARG(phy));
+
+    if(is_xtrans)
+    {
+      const int one = 1;
+      const int lr = FDDM_LR;
+      FDDM_CL_RUN(gd->kernel_fddm_luma, 0, f0 - FDDM_LA, pw, f1 + FDDM_LA,
+                  CLARG(rgb), CLARG(luma), CLARG(tables), CLARG(area), CLARG(pw),
+                  CLARG(width), CLARG(height), CLARG(row0));
+      FDDM_CL_RUN(gd->kernel_fddm_edge_blur, x0 - lr, f0 - lr - FDDM_LG1, x1 + lr, f1 + lr + FDDM_LG1,
+                  CLARG(luma), CLARG(lowpass), CLARG(area), CLARG(pw), CLARG(one));
+      FDDM_CL_RUN(gd->kernel_fddm_edge_blur, x0 - lr, f0 - lr, x1 + lr, f1 + lr,
+                  CLARG(lowpass), CLARG(guide), CLARG(area), CLARG(pw), CLARG(pw));
+      FDDM_CL_RUN(gd->kernel_fddm_tensor, x0, f0 - FDDM_LG2, x1, f1 + FDDM_LG2,
+                  CLARG(guide), CLARG(rows), CLARG(area), CLARG(pw));
+      FDDM_CL_RUN(gd->kernel_fddm_residual, x0 - lr, f0 - lr, x1 + lr, f1 + lr,
+                  CLARG(luma), CLARG(carriers), CLARG(lines), CLARG(area), CLARG(pw));
+      FDDM_CL_RUN(gd->kernel_fddm_fringes, x0, f0, x1, f1,
+                  CLARG(rows), CLARG(carriers), CLARG(rgb), CLARG(tables), CLARG(lines), CLARG(area),
+                  CLARG(pw), CLARG(phx), CLARG(phy));
+    }
+
+    if(do_repair)
+    {
+      const int w0 = MAX(top - FDDM_RZ, 0) - row0;
+      const int w1 = MIN(bottom + FDDM_RZ, height) - row0;
+      FDDM_CL_RUN(gd->kernel_fddm_luma, 0, f0, pw, f1,
+                  CLARG(rgb), CLARG(luma), CLARG(tables), CLARG(area), CLARG(pw),
+                  CLARG(width), CLARG(height), CLARG(row0));
+      FDDM_CL_RUN(gd->kernel_fddm_envelope, x0, w0, x1, w1,
+                  CLARG(mosaic), CLARG(guide), CLARG(area), CLARG(pw), CLARG(width), CLARG(height), CLARG(row0));
+      FDDM_CL_RUN(gd->kernel_fddm_window, x0, w0, x1, w1,
+                  CLARG(luma), CLARG(lowpass), CLARG(tables), CLARG(area), CLARG(pw), CLARG(width));
+      FDDM_CL_RUN(gd->kernel_fddm_repair, x0, y0, x1, y1,
+                  CLARG(mosaic), CLARG(guide), CLARG(luma), CLARG(lowpass), CLARG(rgb), CLARG(dev_out),
+                  CLARG(tables), CLARG(noise), CLARG(area), CLARG(pw), CLARG(width), CLARG(height),
+                  CLARG(row0), CLARG(phx), CLARG(phy));
+    }
+    else
+      FDDM_CL_RUN(gd->kernel_fddm_output, x0, y0, x1, y1,
+                  CLARG(rgb), CLARG(dev_out), CLARG(area), CLARG(pw), CLARG(row0));
+  }
+
+error:
+  dt_opencl_release_mem_object(mosaic);
+  dt_opencl_release_mem_object(rows);
+  dt_opencl_release_mem_object(carriers);
+  dt_opencl_release_mem_object(lowpass);
+  dt_opencl_release_mem_object(guide);
+  dt_opencl_release_mem_object(slopes);
+  dt_opencl_release_mem_object(luma);
+  dt_opencl_release_mem_object(rgb);
+  dt_opencl_release_mem_object(noise);
+  dt_opencl_release_mem_object(lines);
+  dt_opencl_release_mem_object(tables);
+  if(err != CL_SUCCESS)
+    dt_print(DT_DEBUG_OPENCL, "[opencl_demosaic] FDDM problem '%s'", cl_errstr(err));
+  return err;
+}
+
+#undef FDDM_CL_RUN
+#undef FDDM_CL_PX
+#undef FDDM_CL_PY
+#undef FDDM_CL_EXT
+#undef FDDM_CL_REACH
+#endif
+
 #undef FDDM_DN_SCALES
 #undef FDDM_DN_EXACT
 #undef FDDM_DN_MIN
