@@ -2995,6 +2995,22 @@ static gboolean _folder_exists(const char *folder)
   return exists;
 }
 
+// Returns TRUE if a film roll rule still selects at least one film roll. The
+// match has to be the one of get_query_string() in common/collection.c:
+// rules may hold wildcards, a recursive import sets "<folder>%".
+static gboolean _filmroll_rule_matches(const char *text)
+{
+  sqlite3_stmt *stmt = NULL;
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (dt_database_get(darktable.db),
+     "SELECT 1 FROM main.film_rolls WHERE folder LIKE ?1 LIMIT 1",
+     -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, text, -1, SQLITE_TRANSIENT);
+  const gboolean matches = sqlite3_step(stmt) == SQLITE_ROW;
+  sqlite3_finalize(stmt);
+  return matches;
+}
+
 // Resolve a folder path to the film roll that best corresponds to it, so
 // that switching from the folders to the film roll view keeps the user near
 // where they were instead of forcing them to retraverse the tree.
@@ -3110,9 +3126,12 @@ static gboolean _fixup_stale_selection(dt_lib_collect_t *d)
   gboolean changed = FALSE;
 
   // a folder node survives as long as a film roll lives at or under it, so we
-  // only repoint when it has vanished entirely; film rolls are an exact match
-  // and _filmroll_for_folder() returns the path unchanged while it exists.
-  if(property != DT_COLLECTION_PROP_FOLDERS || !_folder_exists(folder))
+  // only repoint when it has vanished entirely; a film roll rule survives as
+  // long as it selects anything.
+  const gboolean alive = property == DT_COLLECTION_PROP_FOLDERS
+    ? _folder_exists(folder)
+    : _filmroll_rule_matches(text);
+  if(!alive)
   {
     gchar *closest = _filmroll_for_folder(folder);
     if(g_strcmp0(closest, folder) != 0)
@@ -3599,8 +3618,12 @@ static void collection_updated(gpointer instance,
   d->rule[d->active_rule].typing = FALSE;
 
   // if a move/delete/erase removed the selected film roll/folder, repoint the
-  // rule at the closest survivor so we don't collapse back to the tree root
-  const gboolean repointed = _fixup_stale_selection(d);
+  // rule at the closest survivor so we don't collapse back to the tree root.
+  // those operations reload the collection; a new query is an explicit choice
+  // and may be ahead of its film roll, which an import creates in a background
+  // job
+  const gboolean repointed = query_change != DT_COLLECTION_CHANGE_NEW_QUERY
+    && _fixup_stale_selection(d);
 
   // determine if we want to refresh the tree or not
   gboolean refresh = TRUE;
