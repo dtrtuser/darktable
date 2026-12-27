@@ -35,6 +35,8 @@
 #include "develop/masks.h"
 #include "develop/blend.h"
 #include "common/colorspaces_inline_conversions.h"
+#include "common/matrices.h"
+#include "common/noiseprofiles.h"
 #include "imageio/imageio_rawspeed.h" // for dt_rawspeed_crop_dcraw_filters
 #include "develop/tiling.h"
 #include "gui/accelerators.h"
@@ -61,6 +63,7 @@ typedef enum dt_iop_demosaic_method_t
   DT_IOP_DEMOSAIC_VNG4 = 2,  // $DESCRIPTION: "VNG4"
   DT_IOP_DEMOSAIC_RCD = 5,   // $DESCRIPTION: "RCD"
   DT_IOP_DEMOSAIC_LMMSE = 6, // $DESCRIPTION: "LMMSE"
+  DT_IOP_DEMOSAIC_FDDM = 8,  // $DESCRIPTION: "FDDM"
   DT_IOP_DEMOSAIC_RCD_DUAL = DT_DEMOSAIC_DUAL | DT_IOP_DEMOSAIC_RCD, // $DESCRIPTION: "RCD (dual)"
   DT_IOP_DEMOSAIC_AMAZE_DUAL = DT_DEMOSAIC_DUAL | DT_IOP_DEMOSAIC_AMAZE, // $DESCRIPTION: "AMaZE (dual)""
   DT_IOP_DEMOSAIC_PASSTHROUGH_MONOCHROME = 3, // $DESCRIPTION: "passthrough (monochrome)"
@@ -70,6 +73,7 @@ typedef enum dt_iop_demosaic_method_t
   DT_IOP_DEMOSAIC_MARKESTEIJN = DT_DEMOSAIC_XTRANS | 1,   // $DESCRIPTION: "Markesteijn 1-pass"
   DT_IOP_DEMOSAIC_MARKESTEIJN_3 = DT_DEMOSAIC_XTRANS | 2, // $DESCRIPTION: "Markesteijn 3-pass"
   DT_IOP_DEMOSAIC_FDC = DT_DEMOSAIC_XTRANS | 4,           // $DESCRIPTION: "frequency domain chroma"
+  DT_IOP_DEMOSAIC_FDDM_XTRANS = DT_DEMOSAIC_XTRANS | 8,   // $DESCRIPTION: "FDDM"
   DT_IOP_DEMOSAIC_MARKEST3_DUAL = DT_DEMOSAIC_DUAL | DT_IOP_DEMOSAIC_MARKESTEIJN_3, // $DESCRIPTION: "Markesteijn 3-pass (dual)"
   DT_IOP_DEMOSAIC_PASSTHR_MONOX = DT_DEMOSAIC_XTRANS | 3, // $DESCRIPTION: "passthrough (monochrome)"
   DT_IOP_DEMOSAIC_PASSTHR_COLORX = DT_DEMOSAIC_XTRANS | 5, // $DESCRIPTION: "photosite color (debug)"
@@ -91,6 +95,9 @@ static const char *_method_str(const int method)
       return "RCD";
     case DT_IOP_DEMOSAIC_LMMSE:
       return "LMMSE";
+    case DT_IOP_DEMOSAIC_FDDM:
+    case DT_IOP_DEMOSAIC_FDDM_XTRANS:
+      return "FDDM";
     case DT_IOP_DEMOSAIC_PASSTHROUGH_MONOCHROME:
       return "PASSTHROUGH_MONOCHROME";
     case DT_IOP_DEMOSAIC_PASSTHROUGH_COLOR:
@@ -144,6 +151,8 @@ typedef enum dt_iop_demosaic_lmmse_t
 typedef struct dt_iop_demosaic_params_t
 {
   dt_iop_demosaic_greeneq_t green_eq;           // $DEFAULT: DT_IOP_GREEN_EQ_NO $DESCRIPTION: "match greens"
+  // for FDDM it holds the strength of the color denoising instead, as a new parameter would need a
+  // new version, which darktable without FDDM can't read for any image
   float median_thrs;                            // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "edge threshold"
   dt_iop_demosaic_smooth_t color_smoothing;     // $DEFAULT: DT_DEMOSAIC_SMOOTH_OFF $DESCRIPTION: "color smoothing"
 
@@ -176,6 +185,7 @@ typedef struct dt_iop_demosaic_params_t
 typedef struct dt_iop_demosaic_gui_data_t
 {
   GtkWidget *median_thrs;
+  GtkWidget *fddm_denoise;
   GtkWidget *greeneq;
   GtkWidget *color_smoothing;
   GtkWidget *demosaic_method_bayer;
@@ -194,6 +204,7 @@ typedef struct dt_iop_demosaic_gui_data_t
   gboolean cs_mask;
   gboolean dual_mask;
   gboolean cs_boost_mask;
+  gboolean denoise_warning;
   gboolean autotune_request;
   gboolean autotune_result;
   float new_radius;
@@ -298,6 +309,9 @@ typedef struct dt_iop_demosaic_data_t
   float cs_center;
   gboolean cs_enabled;
   gboolean dng_gainmap;
+  float color_denoise; // strength for FDDM
+  float noise_a; // variance of a photosite is noise_a * value + noise_b, only set for FDDM
+  float noise_b;
 } dt_iop_demosaic_data_t;
 
 static gboolean _get_thumb_quality(const int width, const int height)
@@ -340,6 +354,7 @@ void amaze_demosaic(const float *const in,
 #include "iop/demosaicing/ppg.c"
 #include "iop/demosaicing/rcd.c"
 #include "iop/demosaicing/lmmse.c"
+#include "iop/demosaicing/fddm.c"
 #include "iop/demosaicing/capture.c"
 #include "iop/demosaicing/dual.c"
 #include "iop/demosaicing/amaze_cl.c"
@@ -691,6 +706,12 @@ static gboolean _tiling_requirements(dt_iop_module_t *self,
       perpix = gpu ? 8 : 2;
       border = gpu ? 26 : 10;
       break;
+    case DT_IOP_DEMOSAIC_FDDM:
+    case DT_IOP_DEMOSAIC_FDDM_XTRANS:
+      // reaches 15 pixels on Bayer and 25 on X-Trans, rounded up to keep the pattern in phase
+      perpix = 2;
+      border = method == DT_IOP_DEMOSAIC_FDDM ? 18 : 30;
+      break;
     case DT_IOP_DEMOSAIC_PPG:
       perpix = 4;
       border = 8;
@@ -807,6 +828,13 @@ static int _apply_gain_map_cl(dt_iop_module_t *self,
 }
 #endif
 
+static void _clip_negative(float *const out, const int width, const int height)
+{
+  const size_t size = (size_t)4 * width * height;
+  DT_OMP_FOR_SIMD(aligned(out : 16))
+  for(size_t k = 0; k < size; k++) out[k] = fmaxf(out[k], 0.0f);
+}
+
 void process(dt_iop_module_t *self,
              dt_dev_pixelpipe_iop_t *const piece,
              const void *const i,
@@ -896,9 +924,16 @@ void process(dt_iop_module_t *self,
   const gboolean do_capture = !passthru &&  !is_4bayer && !show_dual && !run_fast && d->cs_enabled;
   const gboolean greens = is_bayer && d->green_eq != DT_IOP_GREEN_EQ_NO && no_masking && !run_fast && !true_monochrome;
 
+  const gboolean is_fddm = method == DT_IOP_DEMOSAIC_FDDM || method == DT_IOP_DEMOSAIC_FDDM_XTRANS;
+  const gboolean color_denoise = is_fddm && d->color_denoise > 0.0f && no_masking && !run_fast;
+
   const float procmax = dt_iop_get_processed_maximum(piece);
   const float procmin = dt_iop_get_processed_minimum(piece);
   const float exif_iso = img->exif_iso;
+  const dt_iop_buffer_dsc_t *const dsc = &pipe->dsc;
+  dt_aligned_pixel_t wb = { 1.0f, 1.0f, 1.0f, 1.0f };
+  if(dsc->temperature.enabled)
+    for_three_channels(c) wb[c] = dsc->temperature.coeffs[c];
 
   if(do_capture)
   {
@@ -1071,6 +1106,11 @@ void process(dt_iop_module_t *self,
         const int passes = method == DT_IOP_DEMOSAIC_MARKESTEIJN_3 ? 3 : 1;
         if(method == DT_IOP_DEMOSAIC_FDC)
           xtrans_fdc_interpolate(t_out, t_in, width, t_rows, xtrans, exif_iso);
+        else if(method == DT_IOP_DEMOSAIC_FDDM_XTRANS)
+        {
+          if(!fddm_demosaic(t_out, t_in, width, t_rows, filters, xtrans, d->noise_a, d->noise_b, wb))
+            xtrans_markesteijn_interpolate(t_out, t_in, width, t_rows, xtrans, 1, filters);
+        }
         else if(method == DT_IOP_DEMOSAIC_MARKESTEIJN || method == DT_IOP_DEMOSAIC_MARKESTEIJN_3)
           xtrans_markesteijn_interpolate(t_out, t_in, width, t_rows, xtrans, passes, filters);
         else
@@ -1091,10 +1131,24 @@ void process(dt_iop_module_t *self,
           rcd_demosaic(t_out, t_in, width, t_rows, filters, procmax);
         else if(method == DT_IOP_DEMOSAIC_LMMSE)
           lmmse_demosaic(t_out, t_in, width, t_rows, filters, d->lmmse_refine, procmax);
+        else if(method == DT_IOP_DEMOSAIC_FDDM)
+        {
+          if(!fddm_demosaic(t_out, t_in, width, t_rows, filters, xtrans, d->noise_a, d->noise_b, wb))
+            rcd_demosaic(t_out, t_in, width, t_rows, filters, procmax);
+        }
         else if(method != DT_IOP_DEMOSAIC_AMAZE)
           demosaic_ppg(t_out, t_in, width, t_rows, filters, d->median_thrs, 100000);
         else
           amaze_demosaic(t_in, t_out, width, t_rows, filters, procmin);
+      }
+
+      // denoise before sharpening. its coarse scales need the whole image, so with tiles it has to
+      // wait. negative noise matters until then as clipping it would tint the shadows
+      if(is_fddm && !demosaic_mask && !(tiling && color_denoise))
+      {
+        if(color_denoise)
+          fddm_denoise(t_out, width, t_rows, filters, xtrans, d->noise_a, d->noise_b, wb, d->color_denoise);
+        _clip_negative(t_out, width, t_rows);
       }
 
       if(do_capture)
@@ -1110,6 +1164,12 @@ void process(dt_iop_module_t *self,
 
   if(tiling) dt_free_align(t_out);
   dt_free_align(green_in);
+
+  if(tiling && color_denoise)
+  {
+    fddm_denoise(out, width, height, filters, xtrans, d->noise_a, d->noise_b, wb, d->color_denoise);
+    _clip_negative(out, width, height);
+  }
 
   /* The GainMap is defined on the sensor grid, so it is applied to the full
      scale demosaiced data before any resampling to canvas or export size, and
@@ -1720,6 +1780,52 @@ void cleanup_global(dt_iop_module_so_t *self)
   _cleanup_lmmse_gamma();
 }
 
+// noise of a single photosite before white balance. leaves both at zero for an unknown camera
+static void _photosite_noise(const dt_image_t *const img,
+                             float *noise_a,
+                             float *noise_b)
+{
+  *noise_a = *noise_b = 0.0f;
+
+  // DNG 1.7.1 defines this tag for the raw photosites, just what we need
+  if(img->has_dng_noise_profile)
+  {
+    *noise_a = img->dng_noise_a[1];
+    *noise_b = MAX(img->dng_noise_b[1], 0.0f);
+    return;
+  }
+
+  // whole EV steps of highlight preservation are underexposed at a lower ISO, see
+  // _get_iso_highlight_preservation_shift() in denoiseprofile.c
+  const int shift = MAX((int)floorf(img->exif_highlight_preservation), 0);
+  const int iso = (int)img->exif_iso >> shift;
+
+  // our own profiles were taken from demosaiced images, which are smoother than the photosites.
+  // the variance of green photosites in raws of 18 cameras is mostly 13 to 25 times as high.
+  // red and blue are off by what looks like a white balance, so only use green
+  const float photosite_scale = 17.0f;
+  GList *profiles = dt_noiseprofile_get_matching(img);
+  const dt_noiseprofile_t *last = NULL;
+  for(GList *iter = profiles; iter; iter = g_list_next(iter))
+  {
+    const dt_noiseprofile_t *const current = iter->data;
+    dt_noiseprofile_t match = { .iso = iso };
+    if(current->iso == iso)
+      match = *current;
+    else if(last && last->iso < iso && current->iso > iso)
+      dt_noiseprofile_interpolate(last, current, &match);
+    else
+    {
+      last = current;
+      continue;
+    }
+    *noise_a = photosite_scale * MAX(match.a[1], 0.0f);
+    *noise_b = photosite_scale * MAX(match.b[1], 0.0f);
+    break;
+  }
+  g_list_free_full(profiles, dt_noiseprofile_free);
+}
+
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *params,
                    dt_dev_pixelpipe_t *pipe,
@@ -1768,6 +1874,8 @@ void commit_params(dt_iop_module_t *self,
   if(use_method == DT_IOP_DEMOSAIC_PASSTHR_COLORX)
     use_method = DT_IOP_DEMOSAIC_PASSTHROUGH_COLOR;
 
+  const gboolean is_fddm = use_method == DT_IOP_DEMOSAIC_FDDM || use_method == DT_IOP_DEMOSAIC_FDDM_XTRANS;
+  d->color_denoise = is_fddm ? CLIP(p->median_thrs) : 0.0f;
   if(use_method != DT_IOP_DEMOSAIC_PPG)
     d->median_thrs = 0.0f;
 
@@ -1788,10 +1896,21 @@ void commit_params(dt_iop_module_t *self,
 
   d->demosaicing_method = use_method;
 
+  d->noise_a = d->noise_b = 0.0f;
+  if(is_fddm)
+  {
+    _photosite_noise(img, &d->noise_a, &d->noise_b);
+    dt_print_pipe(DT_DEBUG_PIPE, "FDDM noise", pipe, self, DT_DEVICE_NONE, NULL, NULL,
+                  "a=%g b=%g%s", d->noise_a, d->noise_b,
+                  d->noise_a > 0.0f || d->noise_b > 0.0f ? "" : ", unknown camera or ISO, no repair");
+  }
+
   // as some demosaicers don't have OpenCL implementations
   switch(d->demosaicing_method)
   {
     case DT_IOP_DEMOSAIC_FDC:
+    case DT_IOP_DEMOSAIC_FDDM:
+    case DT_IOP_DEMOSAIC_FDDM_XTRANS:
       piece->process_cl_ready = FALSE;
       break;
     default:
@@ -1857,6 +1976,39 @@ void reload_defaults(dt_iop_module_t *self)
     g->new_thrs = 0.0f;
     dt_iop_gui_leave_critical_section(self);
   }
+}
+
+// tell the user if color noise gets removed twice. runs after each pipe run, which also catches
+// changes of the other module
+static void _update_denoise_warning(dt_iop_module_t *self)
+{
+  if(!dt_conf_get_bool("plugins/darkroom/show_warnings")) return;
+
+  dt_iop_demosaic_gui_data_t *g = self->gui_data;
+  const dt_iop_demosaic_params_t *const p = self->params;
+  const gboolean denoising = self->enabled
+    && (p->demosaicing_method == DT_IOP_DEMOSAIC_FDDM
+        || p->demosaicing_method == DT_IOP_DEMOSAIC_FDDM_XTRANS)
+    && p->median_thrs > 0.0f;
+
+  gboolean twice = FALSE;
+  for(GList *iter = self->dev->iop; denoising && iter; iter = g_list_next(iter))
+  {
+    const dt_iop_module_t *const mod = iter->data;
+    twice |= mod->enabled && dt_iop_module_is(mod, "denoiseprofile");
+  }
+
+  // only shown here: denoiseprofile clears its own message whenever it runs
+  if(twice && !self->has_trouble)
+    dt_iop_set_module_trouble_message
+      (self, _("color noise is reduced twice (<u>details</u>)"),
+       _("denoise (profiled) is active too. using it together with\n"
+         "the color denoising here can wash out colors. turn one\n"
+         "of them off, or limit denoise (profiled) to luminance noise"),
+       NULL);
+  else if(!twice && self->has_trouble && g->denoise_warning)
+    dt_iop_clear_module_trouble_message(self);
+  g->denoise_warning = twice;
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
@@ -1939,6 +2091,14 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   p->demosaicing_method = use_method;
 
   gtk_widget_set_visible(g->median_thrs, bayer && isppg);
+  const gboolean isfddm = use_method == DT_IOP_DEMOSAIC_FDDM || use_method == DT_IOP_DEMOSAIC_FDDM_XTRANS;
+  gtk_widget_set_visible(g->fddm_denoise, isfddm);
+  if(isfddm)
+  {
+    float noise_a, noise_b;
+    _photosite_noise(oimg, &noise_a, &noise_b);
+    gtk_widget_set_sensitive(g->fddm_denoise, noise_a > 0.0f || noise_b > 0.0f);
+  }
   gtk_widget_set_visible(g->greeneq, !passing && !bayer4 && !xtrans && !true_monochrome);
   gtk_widget_set_visible(g->color_smoothing, !passing && !bayer4 && !isdual && !true_monochrome);
   gtk_widget_set_visible(g->dual_thrs, isdual);
@@ -2047,6 +2207,8 @@ static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
   dt_iop_demosaic_gui_data_t *g = self->gui_data;
   if(!g) return;
 
+  _update_denoise_warning(self);
+
   dt_iop_gui_enter_critical_section(self);
   if(!g->autotune_result)
   {
@@ -2130,22 +2292,22 @@ void gui_init(dt_iop_module_t *self)
 
   const int xtranspos = dt_bauhaus_combobox_get_from_value(g->demosaic_method_bayer, DT_DEMOSAIC_XTRANS);
 
-  for(int i=0;i<8;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayer, xtranspos);
+  for(int i=0;i<9;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayer, xtranspos);
   gtk_widget_set_tooltip_text(g->demosaic_method_bayer, _("Bayer sensor demosaicing method, PPG and RCD are fast, AMaZE and LMMSE are slow.\nLMMSE is suited best for high ISO images.\nVNG4 is good in rare cases avoiding maze patterns.\ndual demosaicers increase processing time by blending a VNG variant in a second pass."));
 
   g->demosaic_method_xtrans = dt_bauhaus_combobox_from_params(self, "demosaicing_method");
   for(int i=0;i<xtranspos;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_xtrans, 0);
-  dt_bauhaus_combobox_remove_at(g->demosaic_method_xtrans, 7);
+  dt_bauhaus_combobox_remove_at(g->demosaic_method_xtrans, 8);
   gtk_widget_set_tooltip_text(g->demosaic_method_xtrans, _("X-Trans sensor demosaicing method, Markesteijn 3-pass and frequency domain chroma are slow.\ndual demosaicers increase processing time by blending a VNG variant in a second pass."));
 
   g->demosaic_method_bayerfour = dt_bauhaus_combobox_from_params(self, "demosaicing_method");
-  for(int i=0;i<8;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayerfour, xtranspos);
+  for(int i=0;i<9;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayerfour, xtranspos);
   for(int i=0;i<2;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayerfour, 0);
-  for(int i=0;i<4;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayerfour, 1);
+  for(int i=0;i<5;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_bayerfour, 1);
   gtk_widget_set_tooltip_text(g->demosaic_method_bayerfour, _("Bayer4 sensor demosaicing methods."));
 
   g->demosaic_method_mono = dt_bauhaus_combobox_from_params(self, "demosaicing_method");
-  for(int i=0;i<7;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_mono, xtranspos);
+  for(int i=0;i<8;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_mono, xtranspos);
   for(int i=0;i<xtranspos;i++) dt_bauhaus_combobox_remove_at(g->demosaic_method_mono, 0);
   gtk_widget_set_tooltip_text(g->demosaic_method_mono, _("monochrome sensor demosaicing methods."));
 
@@ -2160,6 +2322,13 @@ void gui_init(dt_iop_module_t *self)
   dt_bauhaus_slider_set_digits(g->median_thrs, 3);
   gtk_widget_set_tooltip_text(g->median_thrs, _("threshold for edge-aware median.\nset to 0.0 to switch off\n"
                                                 "set to 1.0 to ignore edges"));
+  g->fddm_denoise = dt_bauhaus_slider_from_params(self, "median_thrs");
+  dt_bauhaus_widget_set_label(g->fddm_denoise, NULL, N_("color denoising"));
+  dt_bauhaus_slider_set_format(g->fddm_denoise, "%");
+  dt_bauhaus_slider_set_digits(g->fddm_denoise, 0);
+  gtk_widget_set_tooltip_text(g->fddm_denoise, _("reduce color noise and keep luminance noise. needs a noise\n"
+                                                 "profile for the camera and ISO value.\n"
+                                                 "set to 0% to switch off"));
   g->lmmse_refine = dt_bauhaus_combobox_from_params(self, "lmmse_refine");
   gtk_widget_set_tooltip_text(g->lmmse_refine, _("LMMSE refinement steps. the median steps average the output,\nrefine adds some recalculation of red & blue channels"));
 
