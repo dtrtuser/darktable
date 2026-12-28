@@ -2027,6 +2027,7 @@ cleanup:
 #define FDDM_CL_PY 30
 #define FDDM_CL_EXT 16
 #define FDDM_CL_REACH 16             // rows around a band that the fringes and the repair need
+#define FDDM_CL_DN_BAND (64 * DT_MEGA) // for a copy of the rows that get their denoised color
 
 // the following have to match the structs in demosaic_fddm.cl
 typedef struct _fddm_cl_tables_t
@@ -2064,6 +2065,26 @@ typedef struct _fddm_cl_noise_t
   float b;
   float floor;
 } _fddm_cl_noise_t;
+
+typedef struct _fddm_cl_denoise_t
+{
+  _fddm_cl_noise_t noise;
+  float lum[3];
+  _fddm_scale_noise_t scales[FDDM_DN_SCALES];
+} _fddm_cl_denoise_t;
+
+static void _fddm_cl_noise(_fddm_cl_noise_t *const c, const _fddm_noise_t *const n)
+{
+  c->wb = n->wb;
+  c->a = n->a;
+  c->b = n->b;
+  c->floor = n->floor;
+  for_three_channels(i)
+  {
+    c->gauss[i] = n->gauss[i];
+    c->poisson[i] = n->poisson[i];
+  }
+}
 
 static cl_mem _fddm_cl_tables(const int devid, const _fddm_pattern_t *const p)
 {
@@ -2152,7 +2173,7 @@ static cl_mem _fddm_cl_lines(const int devid, const _fddm_pattern_t *const p)
     if(err != CL_SUCCESS) goto error; \
   }
 
-// the same as fddm_demosaic() followed by clipping negative values
+// the same as fddm_demosaic(), followed by clipping negative values if clip is set
 static cl_int process_fddm_cl(const dt_iop_module_t *self,
                               const dt_dev_pixelpipe_iop_t *piece,
                               cl_mem dev_in,
@@ -2163,7 +2184,8 @@ static cl_int process_fddm_cl(const dt_iop_module_t *self,
                               const uint32_t filters,
                               const float noise_a,
                               const float noise_b,
-                              const float wb[3])
+                              const float wb[3],
+                              const gboolean clip)
 {
   const dt_iop_demosaic_global_data_t *gd = self->global_data;
   const int devid = piece->pipe->devid;
@@ -2174,6 +2196,7 @@ static cl_int process_fddm_cl(const dt_iop_module_t *self,
   int phy = 0;
   if(!_fddm_find_phase(pattern, filters, xtrans, &phx, &phy)) return DT_OPENCL_PROCESS_CL;
 
+  const float lowest = clip ? 0.0f : -FLT_MAX;
   const gboolean do_repair = noise_a > 0.0f || noise_b > 0.0f;
   cl_mem mosaic = NULL;
   cl_mem rows = NULL;
@@ -2193,12 +2216,8 @@ static cl_int process_fddm_cl(const dt_iop_module_t *self,
   {
     _fddm_noise_t n;
     _fddm_noise_init(&n, pattern, noise_a, noise_b, wb);
-    _fddm_cl_noise_t c = { .wb = n.wb, .a = n.a, .b = n.b, .floor = n.floor };
-    for_three_channels(i)
-    {
-      c.gauss[i] = n.gauss[i];
-      c.poisson[i] = n.poisson[i];
-    }
+    _fddm_cl_noise_t c;
+    _fddm_cl_noise(&c, &n);
     noise = dt_opencl_copy_host_to_device_constant(devid, sizeof(c), &c);
     if(!noise) goto error;
   }
@@ -2286,11 +2305,11 @@ static cl_int process_fddm_cl(const dt_iop_module_t *self,
       FDDM_CL_RUN(gd->kernel_fddm_repair, x0, y0, x1, y1,
                   CLARG(mosaic), CLARG(guide), CLARG(luma), CLARG(lowpass), CLARG(rgb), CLARG(dev_out),
                   CLARG(tables), CLARG(noise), CLARG(area), CLARG(pw), CLARG(width), CLARG(height),
-                  CLARG(row0), CLARG(phx), CLARG(phy));
+                  CLARG(row0), CLARG(phx), CLARG(phy), CLARG(lowest));
     }
     else
       FDDM_CL_RUN(gd->kernel_fddm_output, x0, y0, x1, y1,
-                  CLARG(rgb), CLARG(dev_out), CLARG(area), CLARG(pw), CLARG(row0));
+                  CLARG(rgb), CLARG(dev_out), CLARG(area), CLARG(pw), CLARG(row0), CLARG(lowest));
   }
 
 error:
@@ -2310,11 +2329,155 @@ error:
   return err;
 }
 
+// graphics memory fddm_denoise_cl() needs on top of the image: 4 images at half resolution, 2 for
+// each of the coarser scales, and a band of the output
+static size_t _fddm_denoise_cl_memory(const int width, const int height)
+{
+  const size_t half = (size_t)3 * sizeof(float) * ((width + 1) / 2) * ((height + 1) / 2);
+  return 4 * half + 3 * half / 4 + FDDM_CL_DN_BAND;
+}
+
+// the same as fddm_denoise() on an image, followed by clipping negative values
+static cl_int fddm_denoise_cl(const dt_iop_module_t *self,
+                              const dt_dev_pixelpipe_iop_t *piece,
+                              cl_mem image,
+                              const uint8_t (*const xtrans)[6],
+                              const int width,
+                              const int height,
+                              const uint32_t filters,
+                              const float noise_a,
+                              const float noise_b,
+                              const float wb[3],
+                              const float strength)
+{
+  const dt_iop_demosaic_global_data_t *gd = self->global_data;
+  const int devid = piece->pipe->devid;
+  const _fddm_pattern_t *const pattern = filters == 9u ? &_fddm_xtrans : &_fddm_bayer;
+
+  int phx = 0;
+  int phy = 0;
+  if(!_fddm_find_phase(pattern, filters, xtrans, &phx, &phy)) return DT_OPENCL_PROCESS_CL;
+
+  cl_mem input[FDDM_DN_SCALES] = { NULL };
+  cl_mem blurred[FDDM_DN_SCALES] = { NULL };
+  cl_mem pilot = NULL;
+  cl_mem band = NULL;
+  cl_mem params = NULL;
+  int ws[FDDM_DN_SCALES] = { (width + 1) / 2 };
+  int hs[FDDM_DN_SCALES] = { (height + 1) / 2 };
+  const size_t pixel = 3 * sizeof(float);
+
+  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  _fddm_tables_t *const tables = dt_alloc_aligned(sizeof(_fddm_tables_t));
+  if(!tables) goto error;
+
+  _fddm_noise_t noise;
+  _fddm_cl_denoise_t c;
+  _fddm_noise_init(&noise, pattern, noise_a, noise_b, wb);
+  _fddm_init_tables(pattern, tables);
+  _fddm_scale_noise(pattern, tables, &noise, phx, phy, c.scales);
+  _fddm_cl_noise(&c.noise, &noise);
+  memcpy(c.lum, pattern->lum, sizeof(c.lum));
+  params = dt_opencl_copy_host_to_device_constant(devid, sizeof(c), &c);
+  input[0] = dt_opencl_alloc_device_buffer(devid, pixel * ws[0] * hs[0]);
+  if(!params || !input[0]) goto error;
+
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_fddm_dn_half, ws[0], hs[0],
+          CLARG(image), CLARG(input[0]), CLARG(params), CLARG(width), CLARG(height), CLARG(ws[0]), CLARG(hs[0]));
+  if(err != CL_SUCCESS) goto error;
+
+  // the scales are those of fddm_denoise()
+  int count = 0;
+  while(count < FDDM_DN_SCALES)
+  {
+    const int s = count++;
+    const int step = s ? 2 : 1;
+    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+    blurred[s] = dt_opencl_alloc_device_buffer(devid, pixel * ws[s] * hs[s]);
+    if(!blurred[s]) goto error;
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_fddm_dn_blur, ws[s], hs[s],
+            CLARG(input[s]), CLARG(blurred[s]), CLARG(params), CLARG(s), CLARG(step), CLARG(ws[s]), CLARG(hs[s]));
+    if(err != CL_SUCCESS) goto error;
+    if(count == FDDM_DN_SCALES) break;
+
+    const int w = s ? (ws[s] + 1) / 2 : ws[s];
+    const int h = s ? (hs[s] + 1) / 2 : hs[s];
+    if(MIN(w, h) < FDDM_DN_MIN) break;
+    ws[count] = w;
+    hs[count] = h;
+    if(s == 0)
+    {
+      input[1] = blurred[0];
+      continue;
+    }
+    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+    input[count] = dt_opencl_alloc_device_buffer(devid, pixel * w * h);
+    if(!input[count]) goto error;
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_fddm_dn_decimate, w, h,
+            CLARG(blurred[s]), CLARG(input[count]), CLARG(ws[s]), CLARG(w), CLARG(h));
+    if(err != CL_SUCCESS) goto error;
+  }
+
+  err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  pilot = dt_opencl_alloc_device_buffer(devid, pixel * ws[0] * hs[0]);
+  if(!pilot) goto error;
+  for(int s = count - 1; s >= 0; s--)
+  {
+    const gboolean coarser = s + 1 < count;
+    const int cw = coarser ? ws[s + 1] : 0;
+    const int ch = coarser ? hs[s + 1] : 0;
+    // not read without a coarser scale
+    cl_mem coarse = coarser ? blurred[s + 1] : input[s];
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_fddm_dn_pilot, ws[s], hs[s],
+            CLARG(input[s]), CLARG(blurred[s]), CLARG(pilot), CLARG(params), CLARG(s), CLARG(ws[s]), CLARG(hs[s]));
+    if(err != CL_SUCCESS) goto error;
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_fddm_dn_shrink, ws[s], hs[s],
+            CLARG(input[s]), CLARG(blurred[s]), CLARG(coarse), CLARG(pilot), CLARG(params), CLARG(s),
+            CLARG(cw), CLARG(ch), CLARG(ws[s]), CLARG(hs[s]));
+    if(err != CL_SUCCESS) goto error;
+  }
+
+  // a kernel can't read and write the same image
+  err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  const size_t row_bytes = (size_t)4 * sizeof(float) * width;
+  const int max_rows = CLAMP((int)(FDDM_CL_DN_BAND / row_bytes), 1, height);
+  band = dt_opencl_alloc_device_buffer(devid, row_bytes * max_rows);
+  if(!band) goto error;
+  for(int top = 0; top < height; top += max_rows)
+  {
+    const int rows = MIN(max_rows, height - top);
+    const size_t origin[] = { 0, top, 0 };
+    const size_t region[] = { width, rows, 1 };
+    err = dt_opencl_enqueue_copy_image_to_buffer(devid, image, band, origin, region, 0);
+    if(err != CL_SUCCESS) goto error;
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_fddm_dn_apply, width, rows,
+            CLARG(band), CLARG(image), CLARG(input[0]), CLARG(blurred[0]), CLARG(params), CLARG(strength),
+            CLARG(ws[0]), CLARG(hs[0]), CLARG(top), CLARG(width), CLARG(rows));
+    if(err != CL_SUCCESS) goto error;
+  }
+
+error:
+  for(int s = 0; s < FDDM_DN_SCALES; s++)
+  {
+    // input[1] is blurred[0]
+    if(s != 1) dt_opencl_release_mem_object(input[s]);
+    dt_opencl_release_mem_object(blurred[s]);
+  }
+  dt_opencl_release_mem_object(pilot);
+  dt_opencl_release_mem_object(band);
+  dt_opencl_release_mem_object(params);
+  dt_free_align(tables);
+  if(err != CL_SUCCESS)
+    dt_print(DT_DEBUG_OPENCL, "[opencl_demosaic] FDDM denoising problem '%s'", cl_errstr(err));
+  return err;
+}
+
 #undef FDDM_CL_RUN
 #undef FDDM_CL_PX
 #undef FDDM_CL_PY
 #undef FDDM_CL_EXT
 #undef FDDM_CL_REACH
+#undef FDDM_CL_DN_BAND
 #endif
 
 #undef FDDM_DN_SCALES
