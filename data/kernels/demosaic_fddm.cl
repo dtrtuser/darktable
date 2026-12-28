@@ -42,6 +42,14 @@
 #define FDDM_SLOPE_FLOOR 0.0001f
 #define FDDM_LMIN 0.2f
 #define FDDM_LMAX 0.5f
+#define FDDM_DN_SCALES 10
+#define FDDM_DN_LAMBDA 3.0f
+#define FDDM_DN_LAMBDA2 5.0f
+#define FDDM_DN_PROTECT 32.0f
+#define FDDM_DN_PROTECT_MAX 0.5f
+#define FDDM_DN_EDGE_L 6.0f
+#define FDDM_DN_EDGE_L_MIN 0.2f
+#define FDDM_DN_EDGE_C 5.0f
 
 // has to match _fddm_cl_tables_t in fddm.c. the pattern repeats up to FDDM_EXT along x
 typedef struct fddm_tables_t
@@ -81,6 +89,23 @@ typedef struct fddm_noise_t
   float b;
   float floor;
 } fddm_noise_t;
+
+// has to match _fddm_scale_noise_t in fddm.c
+typedef struct fddm_scale_noise_t
+{
+  float L[3];
+  float Llp[3];
+  float C[2][3];
+  float CLlp[2][3];
+} fddm_scale_noise_t;
+
+// has to match _fddm_cl_denoise_t in fddm.c
+typedef struct fddm_denoise_t
+{
+  fddm_noise_t noise;
+  float lum[3];
+  fddm_scale_noise_t scales[FDDM_DN_SCALES];
+} fddm_denoise_t;
 
 // layout of the carriers, as in _fddm_bayer and _fddm_xtrans
 constant int fddm_bplane[3] = { 1, 0, 1 };
@@ -749,7 +774,7 @@ kernel void fddm_repair(global const float *mosaic, global const float *envelope
                         global const float *window, global const float4 *rgb, write_only image2d_t out,
                         constant fddm_tables_t *t, constant fddm_noise_t *n, const int4 area,
                         const int pw, const int width, const int height, const int row0,
-                        const int phx, const int phy)
+                        const int phx, const int phy, const float lowest)
 {
   AREA_OR_RETURN
   const int i = mad24(y, pw, x);
@@ -771,12 +796,240 @@ kernel void fddm_repair(global const float *mosaic, global const float *envelope
   if(w - L > 4.0f * fmax(n->wb * sqrt(n->a + n->b * L / n->wb), n->floor))
     v = _repair(v, mosaic, envelope, luma, t, n, w, col, row, pw, width, height, row0, phx, phy);
   v.w = 0.0f;
-  write_imagef(out, (int2)(col, row), fmax(v, 0.0f));
+  write_imagef(out, (int2)(col, row), fmax(v, lowest));
 }
 
 kernel void fddm_output(global const float4 *rgb, write_only image2d_t out, const int4 area,
-                        const int pw, const int row0)
+                        const int pw, const int row0, const float lowest)
 {
   AREA_OR_RETURN
-  write_imagef(out, (int2)(x - FDDM_PX, y + row0), fmax(rgb[mad24(y, pw, x)], 0.0f));
+  write_imagef(out, (int2)(x - FDDM_PX, y + row0), fmax(rgb[mad24(y, pw, x)], lowest));
+}
+
+/*
+    Color denoising, see fddm_denoise() in fddm.c. Its images hold L, S / (2L) and T / (2L) for
+    each pixel.
+*/
+
+#define SIZE_OR_RETURN \
+  const int x = get_global_id(0); \
+  const int y = get_global_id(1); \
+  if(x >= width || y >= height) return;
+
+// noise variance of L and both color ratios for a local mean m
+static inline float3 _color_noise(constant fddm_denoise_t *n, const int scale, const float3 m)
+{
+  constant fddm_noise_t *nn = &n->noise;
+  constant fddm_scale_noise_t *ns = &n->scales[scale];
+  const float Lp = fmax(m.x, 0.0f);
+  const float Lf = fmax(m.x, nn->floor);
+  const float r = m.y + 1.0f + m.z;
+  const float b = m.y + 1.0f - m.z;
+  const float g = (1.0f - n->lum[0] * r - n->lum[2] * b) / n->lum[1];
+  const float vr = nn->gauss[0] + nn->poisson[0] * fmax(Lp + Lf * (r - 1.0f), 0.0f);
+  const float vg = nn->gauss[1] + nn->poisson[1] * fmax(Lp + Lf * (g - 1.0f), 0.0f);
+  const float vb = nn->gauss[2] + nn->poisson[2] * fmax(Lp + Lf * (b - 1.0f), 0.0f);
+  const float vL = ns->L[0] * vr + ns->L[1] * vg + ns->L[2] * vb;
+  const float vlp = ns->Llp[0] * vr + ns->Llp[1] * vg + ns->Llp[2] * vb;
+  const float s2 = ns->C[0][0] * vr + ns->C[0][1] * vg + ns->C[0][2] * vb;
+  const float d2 = ns->C[1][0] * vr + ns->C[1][1] * vg + ns->C[1][2] * vb;
+  const float sl = ns->CLlp[0][0] * vr + ns->CLlp[0][1] * vg + ns->CLlp[0][2] * vb;
+  const float dl = ns->CLlp[1][0] * vr + ns->CLlp[1][1] * vg + ns->CLlp[1][2] * vb;
+  return (float3)(vL,
+                  fmax(s2 + m.y * m.y * vlp - 2.0f * m.y * sl, 0.0f) / (Lf * Lf),
+                  fmax(d2 + m.z * m.z * vlp - 2.0f * m.z * dl, 0.0f) / (Lf * Lf));
+}
+
+// means of 2x2 pixels
+kernel void fddm_dn_half(read_only image2d_t in, global float *out, constant fddm_denoise_t *n,
+                         const int iwidth, const int iheight, const int width, const int height)
+{
+  SIZE_OR_RETURN
+  float4 sum = 0.0f;
+  int count = 0;
+  for(int j = 2 * y; j < min(2 * y + 2, iheight); j++)
+    for(int i = 2 * x; i < min(2 * x + 2, iwidth); i++)
+    {
+      sum += readpixel(in, i, j);
+      count++;
+    }
+  sum /= (float)count;
+  const float L = n->lum[0] * sum.x + n->lum[1] * sum.y + n->lum[2] * sum.z;
+  const float Lf = fmax(L, n->noise.floor);
+  vstore3((float3)(L, (0.5f * (sum.x + sum.z) - L) / Lf, 0.5f * (sum.x - sum.z) / Lf), mad24(y, width, x), out);
+}
+
+// edge-avoiding blur
+kernel void fddm_dn_blur(global const float *in, global float *out, constant fddm_denoise_t *n,
+                         const int scale, const int step, const int width, const int height)
+{
+  SIZE_OR_RETURN
+  const float b3[5] = { 1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f, 4.0f / 16.0f, 1.0f / 16.0f };
+  const int i0 = mad24(y, width, x);
+  const float3 c = vload3(i0, in);
+  const float3 var = _color_noise(n, scale, c);
+  const float Lf = n->noise.floor;
+  // gaussians as powers of two
+  const float e = FDDM_DN_EDGE_L_MIN * fmax(c.x, 1e-4f);
+  const float3 k = 0.5f * 1.442695f
+    / (float3)(fmax(FDDM_DN_EDGE_L * FDDM_DN_EDGE_L * var.x, e * e),
+               fmax(FDDM_DN_EDGE_C * FDDM_DN_EDGE_C * var.y, 1e-12f),
+               fmax(FDDM_DN_EDGE_C * FDDM_DN_EDGE_C * var.z, 1e-12f));
+  float3 sum = 0.0f;
+  float wsum = 0.0f;
+  for(int j = 0; j < 5; j++)
+  {
+    const int row = _mirror(y + (j - 2) * step, height) * width;
+    for(int i = 0; i < 5; i++)
+    {
+      const float3 v = vload3(row + _mirror(x + (i - 2) * step, width), in);
+      const float3 d = v - c;
+      const float w = b3[i] * b3[j] * fast_mexp2f(fmin(dot(k, d * d), 126.0f));
+      // average the colors, not their ratios, which would turn gray at low signal
+      const float wl = w * fmax(v.x, Lf);
+      sum += (float3)(w * v.x, wl * v.y, wl * v.z);
+      wsum += w;
+    }
+  }
+  const float l = fmax(sum.x, Lf * wsum);
+  vstore3((float3)(sum.x / wsum, sum.y / l, sum.z / l), i0, out);
+}
+
+kernel void fddm_dn_decimate(global const float *in, global float *out, const int iwidth,
+                             const int width, const int height)
+{
+  SIZE_OR_RETURN
+  vstore3(vload3(2 * (y * iwidth + x), in), mad24(y, width, x), out);
+}
+
+// how much of the shrinkage to apply, less where there is luminance detail
+static inline float _keep(const float energy, const float var, const float detail)
+{
+  const float s0 = fmax(energy - var, 0.0f);
+  const float d = s0 / fmax(s0 + var, 1e-20f) * detail;
+  return 1.0f - FDDM_DN_PROTECT_MAX * (1.0f - exp(-d * d / fmax(FDDM_DN_PROTECT * var, 1e-20f)));
+}
+
+// energy of the luminance detail, and of the color details after a first shrinkage
+kernel void fddm_dn_pilot(global const float *c0, global const float *c1, global float *pilot,
+                          constant fddm_denoise_t *n, const int scale, const int width, const int height)
+{
+  SIZE_OR_RETURN
+  float3 m2 = 0.0f;
+  for(int j = -2; j <= 2; j++)
+  {
+    const int row = _mirror(y + j, height) * width;
+    for(int i = -2; i <= 2; i++)
+    {
+      const int k = row + _mirror(x + i, width);
+      const float3 d = vload3(k, c0) - vload3(k, c1);
+      m2 += d * d;
+    }
+  }
+  m2 /= 25.0f;
+
+  const int i0 = mad24(y, width, x);
+  const float3 mean = vload3(i0, c1);
+  const float3 d = vload3(i0, c0) - mean;
+  const float3 var = _color_noise(n, scale, mean);
+  const float keep = _keep(m2.x, var.x, d.x);
+  const float3 s2 = fmax(m2 - var, 0.0f);
+  const float3 gain = s2 / fmax(s2 + FDDM_DN_LAMBDA * FDDM_DN_LAMBDA * var, 1e-20f);
+  const float3 left = (1.0f - (1.0f - gain) * keep) * d;
+  vstore3((float3)(d.x * d.x, left.y * left.y, left.z * left.z), i0, pilot);
+}
+
+// shrink the color details with the gains of the pilot and add what changed on the coarser
+// scales. c1 gets replaced as in _fddm_dn_shrink(). cwidth is 0 without a coarser scale
+kernel void fddm_dn_shrink(global const float *c0, global float *c1, global const float *coarse,
+                           global const float *pilot, constant fddm_denoise_t *n, const int scale,
+                           const int cwidth, const int cheight, const int width, const int height)
+{
+  SIZE_OR_RETURN
+  float3 m2 = 0.0f;
+  for(int j = -2; j <= 2; j++)
+  {
+    const int row = _mirror(y + j, height) * width;
+    for(int i = -2; i <= 2; i++) m2 += vload3(row + _mirror(x + i, width), pilot);
+  }
+  m2 /= 25.0f;
+
+  const int i0 = mad24(y, width, x);
+  const float3 a = vload3(i0, c0);
+  const float3 mean = vload3(i0, c1);
+  const float3 d = a - mean;
+  const float3 var = _color_noise(n, scale, mean);
+  const float keep = _keep(m2.x, var.x, d.x);
+  const float3 gain = m2 / fmax(m2 + FDDM_DN_LAMBDA2 * FDDM_DN_LAMBDA2 * var, 1e-20f);
+
+  float3 change = 0.0f;
+  if(cwidth == width && cheight == height)
+    change = vload3(i0, coarse);
+  else if(cwidth > 0)
+  {
+    // Catmull-Rom halfway between two pixels
+    const float w[4] = { -0.0625f, 0.5625f, 0.5625f, -0.0625f };
+    for(int j = 0; j < 4; j++)
+    {
+      const float wy = y & 1 ? w[j] : (j == 1 ? 1.0f : 0.0f);
+      const int row = clamp(y / 2 - 1 + j, 0, cheight - 1) * cwidth;
+      if(wy != 0.0f)
+        for(int i = 0; i < 4; i++)
+        {
+          const float wx = x & 1 ? w[i] : (i == 1 ? 1.0f : 0.0f);
+          if(wx != 0.0f) change += wy * wx * vload3(row + clamp(x / 2 - 1 + i, 0, cwidth - 1), coarse);
+        }
+    }
+  }
+
+  float3 o = change - (1.0f - gain) * keep * d;
+  o.x = mean.x;
+  if(scale == 0)
+  {
+    o.yz += a.yz;
+    // no color can be negative
+    const float dr = o.y + o.z;
+    const float db = o.y - o.z;
+    const float dg = -(n->lum[0] * dr + n->lum[2] * db) / n->lum[1];
+    o.yz /= fmax(1.0f, -fmin(dr, fmin(dg, db)));
+  }
+  vstore3(o, i0, c1);
+}
+
+// give the pixels of a band their new color. fine is the input of the finest scale, color its result
+kernel void fddm_dn_apply(global const float4 *rgb, write_only image2d_t out, global const float *fine,
+                          global const float *color, constant fddm_denoise_t *n, const float strength,
+                          const int hwidth, const int hheight, const int row0, const int width, const int height)
+{
+  SIZE_OR_RETURN
+  const int row = y + row0;
+  float4 o = rgb[mad24(y, width, x)];
+  const float lr = n->lum[0];
+  const float lg = n->lum[1];
+  const float lb = n->lum[2];
+  const float L = lr * o.x + lg * o.y + lb * o.z;
+  const float Lp = fmax(L, 0.0f);
+  constant fddm_noise_t *nn = &n->noise;
+  const float slack = 4.0f * fmax(nn->wb * sqrt(nn->a + nn->b * Lp / nn->wb), nn->floor);
+
+  // bilinear, with less weight for neighbors that are darker or brighter than the pixel
+  float sumw = 0.0f;
+  float2 sum = 0.0f;
+  for(int j = 0; j < 2; j++)
+    for(int i = 0; i < 2; i++)
+    {
+      const int k = clamp((row - 1 + 2 * j) >> 1, 0, hheight - 1) * hwidth
+                  + clamp((x - 1 + 2 * i) >> 1, 0, hwidth - 1);
+      const float w = ((row + j) & 1 ? 0.75f : 0.25f) * ((x + i) & 1 ? 0.75f : 0.25f);
+      const float q = fmax(fine[3 * k], 0.0f);
+      const float v = w * (fmin(q, Lp) + slack) / (fmax(q, Lp) + slack);
+      sumw += v;
+      sum += v * vload3(k, color).yz;
+    }
+  const float2 old = (float2)(0.5f * (o.x + o.z) - L, 0.5f * (o.x - o.z)) / fmax(L, nn->floor);
+  const float2 c = old + strength * (sum / sumw - old);
+  const float r = c.x + 1.0f + c.y;
+  const float b = c.x + 1.0f - c.y;
+  o = (float4)(Lp * r, Lp * (1.0f - lr * r - lb * b) / lg, Lp * b, 0.0f);
+  write_imagef(out, (int2)(x, row), fmax(o, 0.0f));
 }

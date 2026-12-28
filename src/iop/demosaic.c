@@ -261,6 +261,12 @@ typedef struct dt_iop_demosaic_global_data_t
   int kernel_fddm_window;
   int kernel_fddm_repair;
   int kernel_fddm_output;
+  int kernel_fddm_dn_half;
+  int kernel_fddm_dn_blur;
+  int kernel_fddm_dn_decimate;
+  int kernel_fddm_dn_pilot;
+  int kernel_fddm_dn_shrink;
+  int kernel_fddm_dn_apply;
   int kernel_fddm_rows[2]; // Bayer, X-Trans
   int kernel_fddm_columns[2]; // Bayer, X-Trans
   int kernel_fddm_leak[2]; // Bayer, X-Trans
@@ -1349,11 +1355,22 @@ int process_cl(dt_iop_module_t *self,
   const gboolean greens = is_bayer && d->green_eq != DT_IOP_GREEN_EQ_NO && no_masking && !run_fast && !true_monochrome;
 
   const gboolean is_fddm = method == DT_IOP_DEMOSAIC_FDDM || method == DT_IOP_DEMOSAIC_FDDM_XTRANS;
-  // the color denoising has no OpenCL code yet
-  if(is_fddm && d->color_denoise > 0.0f && no_masking && !run_fast)
+  const gboolean color_denoise = is_fddm && d->color_denoise > 0.0f && no_masking && !run_fast
+                              && (d->noise_a > 0.0f || d->noise_b > 0.0f);
+  if(color_denoise)
   {
-    dt_opencl_release_mem_object(dev_xtrans);
-    return DT_OPENCL_PROCESS_CL;
+    // it can't be tiled, so leave it to the CPU if it doesn't fit beside the input and output
+    const size_t required = _fddm_denoise_cl_memory(iwidth, iheight)
+                          + sizeof(float) * iwidth * iheight * (greens ? 2 : 1)
+                          + sizeof(float) * 4 * iwidth * iheight
+                          + (direct ? 0 : sizeof(float) * 4 * roi_out->width * roi_out->height);
+    if(required > dt_opencl_get_device_available(devid))
+    {
+      dt_print(DT_DEBUG_PIPE | DT_DEBUG_OPENCL,
+               "OpenCL demosaic falling back to cpu, color denoising needs %zuMB", required / DT_MEGA);
+      dt_opencl_release_mem_object(dev_xtrans);
+      return DT_OPENCL_PROCESS_CL;
+    }
   }
   const dt_iop_buffer_dsc_t *const dsc = &pipe->dsc;
   dt_aligned_pixel_t wb = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -1510,7 +1527,12 @@ int process_cl(dt_iop_module_t *self,
       else if(method == DT_IOP_DEMOSAIC_MARKESTEIJN || method == DT_IOP_DEMOSAIC_MARKESTEIJN_3)
         err = process_markesteijn_cl(self, piece, t_in, t_high, dev_xtrans, xtrans, iwidth, t_rows);
       else if(is_fddm)
-        err = process_fddm_cl(self, piece, t_in, t_high, xtrans, iwidth, t_rows, filters, d->noise_a, d->noise_b, wb);
+      {
+        // the denoising has to wait with tiles and needs the negative noise, see process()
+        err = process_fddm_cl(self, piece, t_in, t_high, xtrans, iwidth, t_rows, filters, d->noise_a, d->noise_b, wb, !color_denoise);
+        if(err == CL_SUCCESS && color_denoise && !tiling)
+          err = fddm_denoise_cl(self, piece, t_high, xtrans, iwidth, t_rows, filters, d->noise_a, d->noise_b, wb, d->color_denoise);
+      }
 
       if(err != CL_SUCCESS) goto finish;
 
@@ -1561,6 +1583,12 @@ int process_cl(dt_iop_module_t *self,
     dt_opencl_release_mem_object(t_low);
     t_high = NULL;
     t_low = NULL;
+  }
+
+  if(tiling && color_denoise)
+  {
+    err = fddm_denoise_cl(self, piece, out_image, xtrans, iwidth, iheight, filters, d->noise_a, d->noise_b, wb, d->color_denoise);
+    if(err != CL_SUCCESS) goto finish;
   }
 
   /* The GainMap is defined on the sensor grid, so it is applied to the full
@@ -1721,6 +1749,12 @@ void init_global(dt_iop_module_so_t *self)
   gd->kernel_fddm_window = dt_opencl_create_kernel(fddm, "fddm_window");
   gd->kernel_fddm_repair = dt_opencl_create_kernel(fddm, "fddm_repair");
   gd->kernel_fddm_output = dt_opencl_create_kernel(fddm, "fddm_output");
+  gd->kernel_fddm_dn_half = dt_opencl_create_kernel(fddm, "fddm_dn_half");
+  gd->kernel_fddm_dn_blur = dt_opencl_create_kernel(fddm, "fddm_dn_blur");
+  gd->kernel_fddm_dn_decimate = dt_opencl_create_kernel(fddm, "fddm_dn_decimate");
+  gd->kernel_fddm_dn_pilot = dt_opencl_create_kernel(fddm, "fddm_dn_pilot");
+  gd->kernel_fddm_dn_shrink = dt_opencl_create_kernel(fddm, "fddm_dn_shrink");
+  gd->kernel_fddm_dn_apply = dt_opencl_create_kernel(fddm, "fddm_dn_apply");
   gd->kernel_fddm_rows[0] = dt_opencl_create_kernel(fddm, "fddm_rows_bayer");
   gd->kernel_fddm_rows[1] = dt_opencl_create_kernel(fddm, "fddm_rows_xtrans");
   gd->kernel_fddm_columns[0] = dt_opencl_create_kernel(fddm, "fddm_columns_bayer");
@@ -1799,6 +1833,12 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_fddm_window);
   dt_opencl_free_kernel(gd->kernel_fddm_repair);
   dt_opencl_free_kernel(gd->kernel_fddm_output);
+  dt_opencl_free_kernel(gd->kernel_fddm_dn_half);
+  dt_opencl_free_kernel(gd->kernel_fddm_dn_blur);
+  dt_opencl_free_kernel(gd->kernel_fddm_dn_decimate);
+  dt_opencl_free_kernel(gd->kernel_fddm_dn_pilot);
+  dt_opencl_free_kernel(gd->kernel_fddm_dn_shrink);
+  dt_opencl_free_kernel(gd->kernel_fddm_dn_apply);
   for(int i = 0; i < 2; i++)
   {
     dt_opencl_free_kernel(gd->kernel_fddm_rows[i]);
@@ -1982,11 +2022,6 @@ void commit_params(dt_iop_module_t *self,
   {
     case DT_IOP_DEMOSAIC_FDC:
       piece->process_cl_ready = FALSE;
-      break;
-    case DT_IOP_DEMOSAIC_FDDM:
-    case DT_IOP_DEMOSAIC_FDDM_XTRANS:
-      // the color denoising has no OpenCL code yet
-      piece->process_cl_ready = d->color_denoise <= 0.0f || dt_pipe_is_fast(pipe) || dt_pipe_is_preview(pipe);
       break;
     default:
       piece->process_cl_ready = TRUE;
